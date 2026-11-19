@@ -344,6 +344,23 @@ def apply_change(cfg, body):
     save_json(CONFIG, cfg)
 
 
+def peer_is_me(port):
+    """True if the loopback connection from `port` belongs to this user.
+
+    Anyone on the machine can connect to 127.0.0.1, and this API can make Wine load a DLL from a
+    folder of the caller's choosing. TCP has no peer credentials, but /proc/net/tcp names the
+    owner of every socket."""
+    try:
+        with open("/proc/net/tcp") as f:
+            for line in f.readlines()[1:]:
+                col = line.split()
+                if int(col[1].rsplit(":", 1)[1], 16) == port and int(col[2].rsplit(":", 1)[1], 16) == PORT:
+                    return int(col[7]) == os.getuid()
+    except (OSError, ValueError, IndexError):
+        pass
+    return False  # can't tell, so no
+
+
 def serve(open_browser=True):
     token = secrets.token_urlsafe(16)
 
@@ -359,9 +376,10 @@ def serve(open_browser=True):
             self.end_headers()
             self.wfile.write(data)
 
-        def local(self):  # DNS-rebinding guard: only answer when addressed as localhost
+        def local(self):  # same user only, and addressed as localhost (DNS-rebinding guard)
             self.server.last_request = time.time()
-            return self.headers.get("Host", "") in (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
+            return (self.headers.get("Host", "") in (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
+                    and peer_is_me(self.client_address[1]))
 
         def do_GET(self):
             if not self.local() or self.path != "/":
