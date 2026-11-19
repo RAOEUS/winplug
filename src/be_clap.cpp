@@ -136,7 +136,7 @@ struct Clap : Backend {
             if (cur) {
                 auto* n = (const clap_event_note_t*)e;
                 host_midi_out(*cur, e->time, (e->type == CLAP_EVENT_NOTE_ON ? 0x90 : 0x80) | (n->channel & 15), n->key & 127,
-                              (uint8_t)(n->velocity * 127));
+                              (uint8_t)(n->velocity * 127 + 0.5));
             }
             break;
         }
@@ -305,11 +305,7 @@ struct Clap : Backend {
     void idle() override {
         if (want_cb.exchange(false)) p->on_main_thread(p);
         if (want_flush.exchange(false)) flush();
-        if (want_restart.exchange(false) && active) { // e.g. a latency change; the shim re-reads it from Info
-            deactivate();
-            activate(g_sr, g_block);
-            host_latency(info.latency);
-        }
+        if (want_restart.exchange(false)) host_reactivate(); // e.g. a latency change
     }
 };
 

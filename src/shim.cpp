@@ -229,8 +229,8 @@ struct Plugin {
         case effEditOpen: {
             uint64_t xwin = (uint64_t)(uintptr_t)ptr;
             Msg r{};
-            if (!rpc(OP_EDIT_OPEN, 0, 0, &xwin, sizeof xwin, &r) || r.a <= 0) return 0;
-            editing = true;
+            editing = true; // before the call: the plugin can ask for a resize while it is still opening
+            if (!rpc(OP_EDIT_OPEN, 0, 0, &xwin, sizeof xwin, &r) || r.a <= 0) { editing = false; drain(); return 0; }
             // The DAW may have sized its window from the placeholder rect; correct it on the next idle.
             std::lock_guard<std::mutex> l(q_mtx);
             queue.push_back(Msg{N_RESIZE, r.a, r.b, 0, 0});
@@ -271,8 +271,11 @@ struct Plugin {
     }
 
     void process(float** hin, float** hout, int total) {
-        for (int off = 0; off < total; off += MAX_BLOCK) {
-            int n = total - off < MAX_BLOCK ? total - off : MAX_BLOCK;
+        // Never hand the plugin more frames than it was told to expect (effSetBlockSize), nor more
+        // than the shared buffers hold; bigger host blocks are processed in several goes.
+        const int chunk = block > 0 && block < MAX_BLOCK ? block : MAX_BLOCK;
+        for (int off = 0; off < total; off += chunk) {
+            int n = total - off < chunk ? total - off : chunk;
             bool ok = !dead;
             if (ok) {
                 for (int c = 0; c < info.num_in; c++) memcpy(in[c], hin[c] + off, sizeof(float) * n);
@@ -294,7 +297,7 @@ struct Plugin {
                     timespec ts{0, 50'000'000};
                     futex_wait(&shm->ack, r - 1, &ts);
                 }
-                shm->n_in = 0; // ponytail: a >8192 block gets all its MIDI in the first chunk
+                shm->n_in = 0; // ponytail: an oversized block gets all its MIDI in the first chunk
                 ok = !dead;
             }
             for (int c = 0; c < info.num_out; c++) {

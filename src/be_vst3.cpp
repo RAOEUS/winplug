@@ -209,6 +209,8 @@ struct Vst3 : Backend {
     Events ein, eout;
     ProcessContext pc{};
     std::atomic<int32> restart{0};
+    std::vector<std::pair<ParamID, float>> parked; // DAW parameter writes made while inactive
+    int resync_in = 0, resyncs_left = 0;           // idle() ticks until the controller is re-synced after a load
 
     Vst3() { ctx.s = this; }
     ~Vst3() override {
@@ -253,6 +255,10 @@ struct Vst3 : Backend {
     }
 
     void process(Shm& shm, float** in, float** out, int n) override {
+        int32 qi;
+        for (auto& [id, v] : parked) // a VST3 processor only takes parameters through process()
+            if (IParamValueQueue* q = pin.addParameterData(id, qi)) q->addPoint(0, v, qi);
+        parked.clear();
         ein.n = 0;
         for (int k = 0; k < shm.n_in; k++) {
             const MidiEv& m = shm.ev_in[k];
@@ -323,9 +329,9 @@ struct Vst3 : Backend {
         for (int32 k = 0; k < eout.n; k++) {
             const Event& e = eout.ev[k];
             if (e.type == Event::kNoteOnEvent)
-                host_midi_out(shm, e.sampleOffset, 0x90 | (e.noteOn.channel & 15), e.noteOn.pitch & 127, (uint8_t)(e.noteOn.velocity * 127));
+                host_midi_out(shm, e.sampleOffset, 0x90 | (e.noteOn.channel & 15), e.noteOn.pitch & 127, (uint8_t)(e.noteOn.velocity * 127 + 0.5f));
             else if (e.type == Event::kNoteOffEvent)
-                host_midi_out(shm, e.sampleOffset, 0x80 | (e.noteOff.channel & 15), e.noteOff.pitch & 127, (uint8_t)(e.noteOff.velocity * 127));
+                host_midi_out(shm, e.sampleOffset, 0x80 | (e.noteOff.channel & 15), e.noteOff.pitch & 127, (uint8_t)(e.noteOff.velocity * 127 + 0.5f));
         }
         for (int32 k = 0; k < pout.used; k++) { // output parameters (meters and such) belong to the controller
             Queue& q = pout.q[k];
@@ -339,8 +345,8 @@ struct Vst3 : Backend {
     void set_param(int i, float v, ParamCtx c) override {
         int32 k;
         if (c == CTX_UI) ctrl->setParamNormalized(pinfo[i].id, v);
-        else if (c == CTX_RT) { if (Queue* q = pin.fresh(pinfo[i].id, k)) q->addPoint(0, v, k); }
-        // CTX_IDLE: a VST3 processor only takes parameters through process(); the controller has the value
+        else if (c == CTX_RT) { if (Queue* q = pin.fresh(pinfo[i].id, k)) q->addPoint(0, v, k); } // queue is empty here, no search needed
+        else if (parked.size() < parked.capacity()) parked.emplace_back(pinfo[i].id, v); // CTX_IDLE, audio thread is parked
     }
     std::string param_str(int what, int i) override {
         if (what == STR_NAME) return u8(pinfo[i].title);
@@ -374,6 +380,11 @@ struct Vst3 : Backend {
         a.pos = 0;
         ctrl->setComponentState(&a);
         if (!b.d.empty()) ctrl->setState(&b);
+        // Many plugins (JUCE ones, Korg's) finish applying a state on their audio thread a moment
+        // later, after the controller was already handed the old values. Hand it the component's
+        // state again once that has settled, or the DAW keeps seeing stale parameters.
+        resync_in = 15; // ~0.5 s, then once more at ~2.5 s for slow loaders
+        resyncs_left = 2;
         return true;
     }
 
@@ -397,6 +408,13 @@ struct Vst3 : Backend {
     }
 
     void idle() override { // restartComponent() can arrive on any thread, so it is handled here
+        if (resyncs_left && --resync_in <= 0) {
+            Stream st;
+            if (comp->getState(&st) == kResultOk) { st.pos = 0; ctrl->setComponentState(&st); }
+            host_params_changed();
+            resync_in = 65;
+            resyncs_left--;
+        }
         int32 f = restart.exchange(0);
         if (f & kLatencyChanged) host_latency((int32_t)proc->getLatencySamples());
         if (f & kParamValuesChanged) host_params_changed();
@@ -498,6 +516,7 @@ Backend* make_vst3(const wchar_t* path, int index, std::string& err) {
         s->pinfo.push_back(pi);
     }
     s->pin.q.resize(np + 512);
+    s->parked.reserve(np + 512);
     s->pout.q.resize(np + 64);
     s->map_midi();
 

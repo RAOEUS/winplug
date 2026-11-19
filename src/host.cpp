@@ -36,7 +36,7 @@ bool x_embed(unsigned child, unsigned parent); // xembed.cpp
 void x_focus(unsigned win);
 void x_sync_pos(unsigned win, bool force);
 
-enum { WM_RPC = WM_APP + 1, WM_WAKE, WM_BYE };
+enum { WM_RPC = WM_APP + 1, WM_WAKE, WM_BYE, WM_RESIZE };
 struct Rpc { Msg m; std::vector<uint8_t> in, out; Msg r; };
 
 std::string utf8(const wchar_t* w) {
@@ -66,6 +66,7 @@ void host_notify(uint32_t op, int a, int b, float f) {
     Msg m{op, a, b, f, 0};
     std::lock_guard<std::mutex> l(g_ntf_mtx);
     // ponytail: DONTWAIT so the audio thread never blocks here; a full socket buffer drops the notification.
+    // (Whole or nothing: Linux queues a unix-socket message this small as one piece, so framing survives.)
     send(g_ntf, &m, sizeof m, MSG_NOSIGNAL | MSG_DONTWAIT);
 }
 
@@ -80,13 +81,14 @@ void host_automate(int idx, float v, bool to_processor) {
 }
 
 void host_param_out(int idx, float v) {
-    if (idx < 0 || idx >= g_np) return;
+    if (!g_shm || idx < 0 || idx >= g_np) return;
     g_params[idx].store(v, std::memory_order_relaxed);
     g_dirty[idx].fetch_or(DIRTY_UI);
     g_shm->dirty_ui.store(1);
 }
 
 void host_latency(int samples) {
+    if (!g_be) return; // plugins announce latency from inside their constructor; Info is read after that anyway
     g_be->info.latency = samples;
     host_notify(N_LATENCY, samples);
 }
@@ -99,6 +101,7 @@ void host_params_changed() {
 
 void host_resize(int w, int h) {
     if (!g_editor || w <= 0 || h <= 0) return;
+    if (!host_on_main()) { PostMessageW(g_wnd, WM_RESIZE, w, h); return; } // SetWindowPos from another thread can deadlock
     SetWindowPos(g_editor, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     host_notify(N_RESIZE, w, h);
 }
@@ -163,11 +166,14 @@ static bool editor_open(unsigned parent, int& w, int& h) {
 static DWORD g_frame_ms = 16;
 static HRESULT WINAPI wait_for_vblank(IDXGIOutput*) { Sleep(g_frame_ms); return S_OK; }
 
-static void fix_vblank() {
+static void fix_vblank(HMODULE dxgi) {
     IDXGIFactory* f = nullptr;
     IDXGIAdapter* a = nullptr;
     IDXGIOutput* o = nullptr;
-    if (FAILED(CreateDXGIFactory(__uuidof(IDXGIFactory), (void**)&f))) return;
+    // Looked up at runtime on purpose: importing dxgi.dll would stop the host from starting at all
+    // wherever Wine's Direct3D stack can't load, even for plugins that never touch it.
+    auto create = (HRESULT (WINAPI*)(REFIID, void**))GetProcAddress(dxgi, "CreateDXGIFactory");
+    if (!create || FAILED(create(__uuidof(IDXGIFactory), (void**)&f))) return;
     if (SUCCEEDED(f->EnumAdapters(0, &a)) && SUCCEEDED(a->EnumOutputs(0, &o)) && o->WaitForVBlank() == E_NOTIMPL) {
         DEVMODEW dm{};
         dm.dmSize = sizeof dm;
@@ -196,6 +202,12 @@ static void set_active(bool on, double sr = 0, int block = 0) {
         g_block = block;
         g_active = g_be->activate(sr, block);
     }
+}
+
+void host_reactivate() { // main thread: the plugin asked to be restarted (latency or port change)
+    if (!g_active) return;
+    set_active(true, g_sr, g_block);
+    host_notify(N_LATENCY, g_be->info.latency);
 }
 
 static void handle(Rpc& q) {
@@ -234,9 +246,10 @@ static void handle(Rpc& q) {
 
 static void on_timer() {
     static bool vblank_checked;
-    if (g_editor && !vblank_checked && GetModuleHandleA("dxgi.dll")) { // only plugins that use DXGI need it
+    HMODULE dxgi = g_editor && !vblank_checked ? GetModuleHandleA("dxgi.dll") : nullptr;
+    if (dxgi) { // only plugins that use DXGI need it
         vblank_checked = true;
-        fix_vblank();
+        fix_vblank(dxgi);
     }
     static unsigned tick;
     if (g_xwin && ++tick % 8 == 0) x_sync_pos(g_xwin, false); // ~4x a second
@@ -260,9 +273,11 @@ static void on_timer() {
     // changes), and the shim answers getParameter from the shared cache. Keep the cache honest by
     // re-reading a slice every tick; anything the DAW has in flight (dirty) is left alone.
     static int cursor;
-    for (int k = 0; k < 512 && k < g_np; k++, cursor = (cursor + 1) % g_np)
-        if (!g_dirty[cursor].load(std::memory_order_relaxed))
-            g_params[cursor].store(g_be->get_param(cursor), std::memory_order_relaxed);
+    for (int k = 0; k < 512 && k < g_np; k++, cursor = (cursor + 1) % g_np) {
+        float seen = g_params[cursor].load(std::memory_order_relaxed);
+        if (!g_dirty[cursor].load(std::memory_order_relaxed)) // compare-exchange: a DAW write in between wins
+            g_params[cursor].compare_exchange_strong(seen, g_be->get_param(cursor), std::memory_order_relaxed);
+    }
     g_be->idle();
 }
 
@@ -276,6 +291,7 @@ static LRESULT CALLBACK msg_proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     case WM_TIMER: on_timer(); return 0;
     case WM_WAKE: if (!g_rpc_depth) g_be->idle(); return 0;
     case WM_BYE: PostQuitMessage(0); return 0;
+    case WM_RESIZE: host_resize((int)w, (int)l); return 0;
     }
     return DefWindowProcW(h, msg, w, l);
 }
@@ -356,8 +372,9 @@ int main(int argc, char** argv) {
     const WCHAR* path = dos_path(argv[3]);
 
     if (!strcmp(argv[1], "--probe")) {
-        if (!path) return 1;
-        if (fmt == "vst2") probe_vst2(path);
+        if (!path && fmt != "ping") return 1;
+        if (fmt == "ping") json_line(0, "ok", ""); // "can this Wine run the host in this prefix at all"
+        else if (fmt == "vst2") probe_vst2(path);
         else if (fmt == "vst3") probe_vst3(path);
         else if (fmt == "clap") probe_clap(path);
         TerminateProcess(GetCurrentProcess(), 0); // skip DLL teardown, some plugins hang in it

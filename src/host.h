@@ -47,6 +47,7 @@ void host_param_out(int idx, float v); // audio thread: processor output paramet
 void host_resize(int w, int h);        // main thread: plugin wants a different editor size
 void host_latency(int samples);
 void host_params_changed();            // main thread: re-read every parameter value
+void host_reactivate();                // main thread: deactivate + activate, safely against the audio thread
 void host_wake();                      // any thread: run Backend::idle() soon
 bool host_on_main();
 void host_midi_out(Shm& shm, int frame, uint8_t a, uint8_t b, uint8_t c);
