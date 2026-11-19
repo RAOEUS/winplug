@@ -1,0 +1,10 @@
+[Unit]
+Description=winplug: bridge newly installed Windows plugins automatically
+
+[Service]
+ExecStart=@BIN@/winplug watch
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

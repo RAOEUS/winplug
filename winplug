@@ -7,6 +7,7 @@ into ~/.vst/winplug, where every Linux DAW already looks.
   winplug            open the web UI
   winplug sync       scan and (re)write the bridged plugins
   winplug list       show what was found
+  winplug watch      keep syncing by itself as plugins get installed or removed (the installer runs this as a service)
   winplug update-runners   update Proton builds through ProtonPlus
 """
 import argparse, glob, json, os, re, secrets, shutil, struct, subprocess, sys, threading, time, webbrowser
@@ -321,6 +322,28 @@ def sync(cfg):
     return state
 
 
+def watch(interval=15):
+    """Sync whenever the installed plugins, the Wine builds or the config change.
+
+    Polling keeps this dependency-free. A change has to hold still for one interval before it is
+    acted on, because installers keep writing for a while."""
+    def snapshot():
+        cfg = load_config()
+        return json.dumps([cfg, sorted((p, os.stat(p).st_mtime_ns) for _, p, _ in candidates(cfg)), sorted(runners().items())])
+    synced = previous = None
+    while True:
+        try:
+            now = snapshot()
+            if now == previous and now != synced:
+                state = sync(load_config())
+                print(f"synced: {state['synced']} plugins", *state["broken"], flush=True)
+                synced = now
+            previous = now
+        except Exception as e:  # a file vanishing mid-scan and the like; try again next round
+            print("watch:", e, file=sys.stderr, flush=True)
+        time.sleep(interval)
+
+
 def update_runners():
     """Proton builds are ProtonPlus's job; this just runs its updater when nothing is using Wine."""
     if not shutil.which("protonplus"):
@@ -514,13 +537,15 @@ def serve(open_browser=True):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", nargs="?", default="gui", choices=["gui", "sync", "list", "update-runners"])
+    ap.add_argument("command", nargs="?", default="gui", choices=["gui", "sync", "list", "watch", "update-runners"])
     ap.add_argument("--no-browser", action="store_true", help="gui: don't open a browser")
     args = ap.parse_args()
     if args.command == "gui":
         return serve(not args.no_browser)
     if args.command == "update-runners":
         return print(update_runners())
+    if args.command == "watch":
+        return watch()
     state = sync(load_config()) if args.command == "sync" else scan(load_config())
     for p in state["plugins"]:
         mark = "x" if p["enabled"] else " "

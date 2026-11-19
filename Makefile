@@ -10,7 +10,7 @@ all: build/winplug-host.exe.so build/libwinplug.so
 build/winplug-host.exe.so: $(HOST_SRC) src/xembed.cpp $(HDRS)
 	@mkdir -p build
 	g++ -std=c++20 $(CXXFLAGS) -fPIC -c -o build/xembed.o src/xembed.cpp
-	wineg++ -std=c++20 $(CXXFLAGS) -Wno-attributes -I$(TP) -I$(TP)/clap/include -o build/winplug-host.exe $(HOST_SRC) build/xembed.o -lole32 -lgdi32 -ldxgi -lxcb
+	wineg++ -std=c++20 $(CXXFLAGS) -Wno-attributes -I$(TP) -I$(TP)/clap/include -o build/winplug-host.exe $(HOST_SRC) build/xembed.o -lole32 -lgdi32 -lxcb
 
 build/libwinplug.so: src/shim.cpp $(HDRS)
 	@mkdir -p build
@@ -25,6 +25,19 @@ build/testhost: test/testhost.cpp src/vst2.h
 test: build/testhost
 	build/testhost "$(PLUGIN)"
 
+# MIDI in and out for every format, using tiny echo plugins built here as winelib DLLs.
+TESTP := build/testplugins
+WTEST := wineg++ -std=c++20 -O1 -shared -Wno-attributes -I$(TP) -I$(TP)/clap/include
+test-midi: all build/testhost
+	@mkdir -p $(TESTP)
+	$(WTEST) -o $(TESTP)/echo_vst2.dll.so test/plugins/echo_vst2.cpp test/plugins/echo_vst2.spec
+	$(WTEST) -o $(TESTP)/echo_clap_midi.clap.so test/plugins/echo_clap.cpp test/plugins/echo_clap.spec
+	$(WTEST) -DNOTE_DIALECT -o $(TESTP)/echo_clap_notes.clap.so test/plugins/echo_clap.cpp test/plugins/echo_clap.spec
+	$(WTEST) -o $(TESTP)/echo_vst3.vst3.so test/plugins/echo_vst3.cpp test/plugins/echo_vst3.spec $(TP)/pluginterfaces/base/funknown.cpp -lole32
+	@set -e; for t in "vst2 echo_vst2.dll" "clap echo_clap_midi.clap" "clap echo_clap_notes.clap" "vst3 echo_vst3.vst3"; do set -- $$t; \
+		echo "== $$2"; python3 test/stamp.py $$1 $(TESTP)/$$2.so $(TESTP)/$$2.bridged.so; \
+		build/testhost $(TESTP)/$$2.bridged.so --midi-echo | grep -E "got|MIDI echo|FAIL|^OK"; done
+
 install: all
 	install -Dm755 build/winplug-host.exe.so $(PREFIX)/lib/winplug/winplug-host.exe.so
 	install -Dm755 build/libwinplug.so $(PREFIX)/lib/winplug/libwinplug.so
@@ -32,16 +45,24 @@ install: all
 	mkdir -p $(PREFIX)/share/applications
 	sed 's|@BIN@|$(PREFIX)/bin|' dist/winplug.desktop > $(PREFIX)/share/applications/winplug.desktop
 
-# Optional: update Proton builds weekly (runs ProtonPlus, skipped while Wine is in use).
+# Background helpers (systemd user units): pick up newly installed plugins automatically, and
+# update Proton builds weekly through ProtonPlus (skipped while Wine is in use).
 UNITS := $(HOME)/.config/systemd/user
-autoupdate:
+services:
 	mkdir -p $(UNITS)
-	sed 's|@BIN@|$(PREFIX)/bin|' dist/winplug-update.service > $(UNITS)/winplug-update.service
+	for u in winplug-watch.service winplug-update.service; do sed 's|@BIN@|$(PREFIX)/bin|' dist/$$u > $(UNITS)/$$u; done
 	cp dist/winplug-update.timer $(UNITS)/
 	systemctl --user daemon-reload
-	systemctl --user enable --now winplug-update.timer
+	systemctl --user enable --now winplug-watch.service winplug-update.timer
+	systemctl --user restart winplug-watch.service
 
-.PHONY: all test install autoupdate clean
+uninstall:
+	-systemctl --user disable --now winplug-watch.service winplug-update.timer
+	rm -f $(UNITS)/winplug-watch.service $(UNITS)/winplug-update.service $(UNITS)/winplug-update.timer
+	rm -f $(PREFIX)/bin/winplug $(PREFIX)/share/applications/winplug.desktop
+	rm -rf $(PREFIX)/lib/winplug $(HOME)/.vst/winplug
+
+.PHONY: all test test-midi install services uninstall clean
 clean:
 	rm -rf build
 
