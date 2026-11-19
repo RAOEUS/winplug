@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=winplug
+Comment=Manage bridged Windows audio plugins
+Exec=@BIN@/winplug
+Icon=audio-x-generic
+Categories=AudioVideo;Audio;
+Terminal=false

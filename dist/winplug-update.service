@@ -1,0 +1,6 @@
+[Unit]
+Description=Update Proton builds used by winplug (through ProtonPlus)
+
+[Service]
+Type=oneshot
+ExecStart=@BIN@/winplug update-runners

@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""winplug: bridge Windows VST2/VST3/CLAP plugins into Linux DAWs.
+
+Finds plugins in your Wine prefixes and writes one small native VST2 plugin per Windows plugin
+into ~/.vst/winplug, where every Linux DAW already looks.
+
+  winplug            open the web UI
+  winplug sync       scan and (re)write the bridged plugins
+  winplug list       show what was found
+  winplug update-runners   update Proton builds through ProtonPlus
+"""
+import argparse, glob, json, os, re, secrets, shutil, struct, subprocess, sys, threading, time, webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HOME = Path.home()
+HERE = Path(__file__).resolve().parent
+LIB = next((d for d in (HERE.parent / "lib/winplug", HERE / "build") if (d / "libwinplug.so").exists()), HERE / "build")
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "winplug/config.json"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "winplug"
+OUT = HOME / ".vst/winplug"
+LOG = CACHE / "winplug.log"
+PLACEHOLDER, CFG_SIZE = b"WINPLUG_CFG_PLACEHOLDER", 4096
+PORT = 8177
+
+# Where Windows installers put plugins, relative to drive_c (matched case-insensitively).
+SCAN = {
+    "vst3": ["Program Files/Common Files/VST3"],
+    "clap": ["Program Files/Common Files/CLAP"],
+    "vst2": ["Program Files/VstPlugins", "Program Files/Steinberg/VstPlugins", "Program Files/Common Files/VST2",
+             "Program Files/Common Files/Steinberg/VST2"],
+}
+EXT = {".vst3": "vst3", ".clap": "clap", ".dll": "vst2"}
+# Wine builds besides the system one: Proton (Steam / ProtonPlus) and standalone builds.
+RUNNER_GLOBS = ["~/.local/share/Steam/compatibilitytools.d/*/files/bin/wine",
+                "~/.local/share/Steam/steamapps/common/Proton*/files/bin/wine",
+                "~/.var/app/com.valvesoftware.Steam/data/Steam/compatibilitytools.d/*/files/bin/wine",
+                "/usr/share/steam/compatibilitytools.d/*/files/bin/wine", "/opt/*/bin/wine",
+                "~/.local/share/lutris/runners/wine/*/bin/wine", "~/.local/share/bottles/runners/*/bin/wine"]
+lock = threading.Lock()
+
+
+def load_config():
+    cfg = {"runner": "system", "prefix_runner": {}, "prefixes": [], "dirs": [], "disabled": []}
+    try:
+        cfg.update(json.loads(CONFIG.read_text()))
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1))
+    tmp.replace(path)
+
+
+def runners():
+    """name -> wine binary: system Wine plus every Proton / standalone Wine build found."""
+    found, seen = {}, set()
+    if w := shutil.which("wine"):
+        found["system"] = w
+        seen.add(os.path.realpath(w))
+    for pattern in RUNNER_GLOBS:
+        for w in sorted(glob.glob(os.path.expanduser(pattern))):
+            if os.access(w, os.X_OK) and os.path.realpath(w) not in seen:
+                seen.add(os.path.realpath(w))
+                found[w.split("/bin/wine")[0].removesuffix("/files").rsplit("/", 1)[1]] = w
+    return found
+
+
+def runner_for(cfg, prefix, avail):
+    name = cfg["prefix_runner"].get(prefix) or cfg["runner"]
+    if name not in avail:  # e.g. a Proton build that was uninstalled
+        name = "system" if "system" in avail else next(iter(avail), None)
+    return name
+
+
+def prefixes(cfg):
+    cands = glob.glob(str(HOME / ".wine*")) + glob.glob(str(HOME / ".local/share/wineprefixes/*")) + cfg["prefixes"]
+    return sorted({os.path.realpath(p) for p in cands if os.path.isfile(os.path.join(p, "system.reg"))})
+
+
+def find_prefix(path):
+    for parent in Path(path).parents:
+        if (parent / "system.reg").is_file():
+            return str(parent)
+    return None
+
+
+def ci_path(root, rel):
+    """Resolve rel under root ignoring case, the way Windows would."""
+    cur = [root]
+    for part in rel.split("/"):
+        nxt = []
+        for d in cur:
+            try:
+                nxt += [os.path.join(d, e) for e in os.listdir(d) if e.lower() == part.lower()]
+            except OSError:
+                pass
+        cur = nxt
+    return [d for d in cur if os.path.isdir(d)]
+
+
+def is_win64(path):
+    try:
+        with open(path, "rb") as f:
+            head = f.read(0x40)
+            if head[:2] != b"MZ":
+                return False
+            f.seek(struct.unpack_from("<I", head, 0x3C)[0])
+            sig = f.read(6)
+            return sig[:4] == b"PE\0\0" and struct.unpack_from("<H", sig, 4)[0] == 0x8664
+    except (OSError, struct.error):
+        return False
+
+
+def candidates(cfg):
+    """Yield (format, path, prefix) for every 64-bit plugin-looking file."""
+    seen = set()
+    roots = [(fmt, d, p) for p in prefixes(cfg) for fmt, rels in SCAN.items() for rel in rels
+             for d in ci_path(os.path.join(p, "drive_c"), rel)]
+    roots += [(None, os.path.expanduser(d), None) for d in cfg["dirs"]]
+    default_prefix = next(iter(prefixes(cfg)), None)
+    for fmt, root, prefix in roots:
+        for dirpath, _, files in os.walk(root, followlinks=True):
+            for name in sorted(files):
+                path = os.path.join(dirpath, name)
+                f = EXT.get(os.path.splitext(name)[1].lower())
+                real = os.path.realpath(path)
+                if not f or (fmt and f != fmt) or real in seen or not is_win64(path):
+                    continue
+                seen.add(real)
+                pfx = prefix or find_prefix(real) or default_prefix
+                if pfx:
+                    yield f, path, pfx
+
+
+def probe(wine, prefix, fmt, path, cache):
+    """Ask the host what plugins a file contains. Cached until the file changes."""
+    host = LIB / "winplug-host.exe.so"
+    st = os.stat(path)
+    stamp = [st.st_mtime_ns, st.st_size]
+    hit = cache.get(path)
+    if hit and hit["stamp"] == stamp:
+        return hit["plugins"], hit.get("error")
+    env = dict(os.environ, WINEPREFIX=prefix, WINEDEBUG="-all")
+    plugins, error = [], None
+    try:
+        out = subprocess.run([wine, str(host), "--probe", fmt, path], env=env, capture_output=True, text=True,
+                             errors="replace", timeout=180).stdout
+        plugins = [json.loads(l[8:]) for l in out.splitlines() if l.startswith("WINPLUG ")]
+        if not plugins:
+            error = "not a plugin" if fmt == "vst2" else "failed to load"
+    except subprocess.TimeoutExpired:
+        error = "timed out while loading"
+    except OSError as e:
+        error = str(e)
+    cache[path] = {"stamp": stamp, "plugins": plugins, "error": error}
+    return plugins, error
+
+
+def scan(cfg):
+    """Everything the UI and sync need: runners, prefixes and the plugin list with output names."""
+    avail = runners()
+    cache_file = CACHE / "probe.json"
+    try:
+        cache = json.loads(cache_file.read_text())
+    except (OSError, ValueError):
+        cache = {}
+    plugins = []
+
+    def look(c):  # some plugins take seconds to load, so probe a few at a time
+        runner = runner_for(cfg, c[2], avail)
+        return probe(avail[runner], c[2], c[0], c[1], cache) if runner else ([], "no Wine found")
+    cands = list(candidates(cfg))
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(look, cands))
+    for (fmt, path, prefix), (found, error) in zip(cands, results):
+        if error == "not a plugin":  # support DLLs living next to VST2 plugins
+            continue
+        for p in found or [{"index": 0, "name": Path(path).stem, "vendor": ""}]:
+            key = f"{fmt}:{path}:{p['index']}"
+            plugins.append({"key": key, "name": p["name"] or Path(path).stem, "vendor": p["vendor"], "format": fmt,
+                            "path": path, "prefix": prefix, "index": p["index"], "error": error,
+                            "enabled": key not in cfg["disabled"] and not error})
+    save_json(cache_file, {k: v for k, v in cache.items() if os.path.exists(k)})
+
+    # Output file names: the plugin name, made unique by format and then by prefix when needed.
+    def base(p, level):
+        name = re.sub(r'[/\\:*?"<>|\0]', "_", p["name"]).strip() or "plugin"
+        tags = [p["format"].upper()] * (level > 0) + [os.path.basename(p["prefix"])] * (level > 1) + [str(p["index"])] * (level > 2)
+        return name + (f" ({', '.join(tags)})" if tags else "")
+    live = [p for p in plugins if p["enabled"]]
+    for p in live:
+        p["level"] = 0
+    for level in (1, 2, 3):
+        names = [base(p, p["level"]) for p in live]
+        for p, n in zip(live, names):
+            if names.count(n) > 1:
+                p["level"] = level
+    for p in live:
+        p["file"] = base(p, p.pop("level")) + ".so"
+    plugins.sort(key=lambda p: (p["prefix"], p["name"].lower(), p["format"]))
+    return {"runners": [{"name": n, "path": w} for n, w in avail.items()], "runner": cfg["runner"],
+            "prefixes": [{"path": p, "runner": cfg["prefix_runner"].get(p, "")} for p in prefixes(cfg)],
+            "dirs": cfg["dirs"], "plugins": plugins, "out": str(OUT), "log": str(LOG)}
+
+
+def sync(cfg):
+    """Write one stamped copy of the shim per enabled plugin, remove the rest."""
+    state = scan(cfg)
+    avail = {r["name"]: r["path"] for r in state["runners"]}
+    template = (LIB / "libwinplug.so").read_bytes()
+    at = template.index(PLACEHOLDER)
+    OUT.mkdir(parents=True, exist_ok=True)
+    CACHE.mkdir(parents=True, exist_ok=True)
+    if LOG.exists() and LOG.stat().st_size > 2 << 20:
+        LOG.write_text("")
+    wanted = set()
+    for p in state["plugins"]:
+        if not p["enabled"]:
+            continue
+        lines = {"name": p["name"], "format": p["format"], "index": p["index"], "plugin": p["path"],
+                 "wine": avail[runner_for(cfg, p["prefix"], avail)], "host": LIB / "winplug-host.exe.so", "log": LOG,
+                 "env.WINEPREFIX": p["prefix"], "envdefault.WINEDEBUG": "-all"}
+        blob = "".join(f"{k}={v}\n" for k, v in lines.items()).encode()
+        if len(blob) >= CFG_SIZE or any("\n" in str(v) for v in lines.values()):
+            p["enabled"], p["error"] = False, "path too long"
+            continue
+        data = template[:at] + blob.ljust(CFG_SIZE, b"\0") + template[at + CFG_SIZE:]
+        target = OUT / p["file"]
+        wanted.add(target.name)
+        if not target.exists() or target.read_bytes() != data:  # untouched files keep DAW scan caches valid
+            tmp = OUT / (p["file"] + ".tmp")
+            tmp.write_bytes(data)
+            tmp.chmod(0o755)
+            tmp.replace(target)
+    for f in OUT.glob("*.so"):
+        if f.name not in wanted:
+            f.unlink()
+    state["synced"] = len(wanted)
+    return state
+
+
+def update_runners():
+    """Proton builds are ProtonPlus's job; this just runs its updater when nothing is using Wine."""
+    if not shutil.which("protonplus"):
+        return "ProtonPlus is not installed; install it to manage Proton builds."
+    if subprocess.run(["pgrep", "-x", "wineserver"], capture_output=True).returncode == 0:
+        return "Wine is running (a DAW with bridged plugins?). Skipped, swapping Proton under it would break the session."
+    r = subprocess.run(["protonplus", "update", "all"], capture_output=True, text=True, errors="replace", timeout=3600)
+    return re.sub(r"\x1b\[[0-9;]*m", "", r.stdout + r.stderr).strip() or "Up to date."
+
+
+# ---- web UI -----------------------------------------------------------------------------------
+
+PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>winplug</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#f6f5f2;--card:#fff;--fg:#1d1c1a;--dim:#77736c;--line:#e3e0da;--acc:#b4451f;--ok:#2c7a4b;--bad:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#161514;--card:#201f1d;--fg:#ece9e4;--dim:#96918a;--line:#33312e;--acc:#f0895f;--ok:#6cc391;--bad:#f08a80}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif}
+main{max-width:980px;margin:0 auto;padding:28px 16px 60px}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:22px}
+h1{font-size:22px;margin:0 auto 0 0;letter-spacing:-.02em}h1 small{font-size:13px;font-weight:400;color:var(--dim);margin-left:8px}
+button,select,input[type=text]{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:7px;padding:6px 11px}
+button{cursor:pointer}button.primary{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+button:disabled{opacity:.5;cursor:wait}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;margin-bottom:16px;overflow:hidden}
+.head{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:11px 14px;border-bottom:1px solid var(--line)}
+.head b{margin-right:auto;font-family:ui-monospace,monospace;font-size:13.5px;word-break:break-all}
+label{color:var(--dim);font-size:13px}
+.row{display:grid;grid-template-columns:auto 1fr auto;gap:4px 12px;align-items:center;padding:8px 14px;border-top:1px solid var(--line)}
+.row:first-of-type{border-top:0}.row input{width:17px;height:17px;accent-color:var(--acc)}
+.name{font-weight:600}.sub{grid-column:2/4;color:var(--dim);font-size:12.5px;word-break:break-all}
+.tag{font-size:11.5px;font-weight:700;letter-spacing:.04em;border:1px solid var(--line);border-radius:5px;padding:1px 6px;color:var(--dim)}
+.err{color:var(--bad)}.okc{color:var(--ok)}
+#msg{white-space:pre-wrap;color:var(--dim);font-size:13.5px;min-height:1.4em;margin:0 2px 14px}
+.empty{padding:14px;color:var(--dim)}.dirs{padding:11px 14px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.dirs input{flex:1;min-width:200px}.chip{font-family:ui-monospace,monospace;font-size:12.5px;border:1px solid var(--line);border-radius:6px;padding:3px 8px}
+.chip a{color:var(--bad);cursor:pointer;margin-left:6px;text-decoration:none}
+</style></head><body><main>
+<header><h1>winplug<small>Windows plugins, bridged</small></h1>
+<label>Default runner <select id="runner"></select></label>
+<button id="upd" title="Runs ProtonPlus to update installed Proton builds">Update Proton</button>
+<button id="sync" class="primary">Rescan &amp; sync</button></header>
+<div id="msg">Scanning…</div><div id="list"></div>
+<section><div class="dirs"><label>Extra plugin folders</label><span id="dirs"></span>
+<input type="text" id="dir" placeholder="/path/to/folder with .dll / .vst3 / .clap"><button id="add">Add</button></div></section>
+</main><script>
+const TOKEN="__TOKEN__", $=id=>document.getElementById(id), esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let S=null;
+async function api(path,body){
+  document.querySelectorAll('button').forEach(b=>b.disabled=true);
+  try{const r=await fetch(path,{method:body?'POST':'GET',headers:{'X-Token':TOKEN,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+    const j=await r.json(); if(j.plugins){S=j;render()} return j}
+  catch(e){$('msg').textContent='Lost contact with winplug: '+e}
+  finally{document.querySelectorAll('button').forEach(b=>b.disabled=false)}
+}
+const opts=(sel,first)=>(first?`<option value="">${first}</option>`:'')+S.runners.map(r=>`<option ${r.name===sel?'selected':''} value="${esc(r.name)}">${esc(r.name==='system'?'System Wine':r.name)}</option>`).join('');
+function render(){
+  $('runner').innerHTML=opts(S.runner);
+  const on=S.plugins.filter(p=>p.enabled).length;
+  $('msg').innerHTML=(S.note?esc(S.note)+'\n':'')+`<span class="okc">${on} plugin${on==1?'':'s'}</span> bridged into ${esc(S.out)} as VST2. Rescan them in your DAW after changes.`;
+  $('list').innerHTML=S.prefixes.map(px=>{
+    const ps=S.plugins.filter(p=>p.prefix===px.path);
+    return `<section><div class="head"><b>${esc(px.path)}</b><label>Runner <select data-prefix="${esc(px.path)}">${opts(px.runner,'Default')}</select></label></div>`+
+      (ps.length?ps.map(p=>`<div class="row"><input type="checkbox" data-key="${esc(p.key)}" ${p.enabled?'checked':''} ${p.error?'disabled':''}>
+        <span class="name">${esc(p.name)} <span class="sub" style="font-weight:400">${esc(p.vendor)}</span></span><span class="tag">${p.format.toUpperCase()}</span>
+        <span class="sub ${p.error?'err':''}">${p.error?esc(p.error)+' — ':''}${esc(p.path.replace(px.path+'/drive_c/','C:/'))}</span></div>`).join(''):'<div class="empty">No 64-bit plugins found in this prefix.</div>')+'</section>'}).join('')
+    ||'<section><div class="empty">No Wine prefixes found. Install a plugin with Wine first, or add a folder below.</div></section>';
+  $('dirs').innerHTML=S.dirs.map(d=>`<span class="chip">${esc(d)}<a data-rm="${esc(d)}">✕</a></span>`).join(' ');
+}
+document.addEventListener('change',e=>{const t=e.target;
+  if(t.id==='runner')api('/api/config',{runner:t.value});
+  else if(t.dataset.prefix)api('/api/config',{prefix_runner:{[t.dataset.prefix]:t.value}});
+  else if(t.dataset.key)api('/api/config',{toggle:{[t.dataset.key]:t.checked}})});
+document.addEventListener('click',e=>{const t=e.target;
+  if(t.id==='sync')api('/api/sync',{force:true});
+  else if(t.id==='upd'){$('msg').textContent='Updating Proton builds…';api('/api/update-runners',{})}
+  else if(t.id==='add'&&$('dir').value.trim()){api('/api/config',{add_dir:$('dir').value.trim()});$('dir').value=''}
+  else if(t.dataset.rm)api('/api/config',{remove_dir:t.dataset.rm})});
+api('/api/sync',{});
+</script></body></html>"""
+
+
+def apply_change(cfg, body):
+    if body.get("runner"):
+        cfg["runner"] = str(body["runner"])
+    for prefix, name in (body.get("prefix_runner") or {}).items():
+        cfg["prefix_runner"].pop(prefix, None)
+        if name:
+            cfg["prefix_runner"][prefix] = str(name)
+    for key, on in (body.get("toggle") or {}).items():
+        cfg["disabled"] = [k for k in cfg["disabled"] if k != key] + ([] if on else [key])
+    if body.get("add_dir"):
+        d = os.path.abspath(os.path.expanduser(str(body["add_dir"])))
+        if os.path.isdir(d) and d not in cfg["dirs"]:
+            cfg["dirs"].append(d)
+    cfg["dirs"] = [d for d in cfg["dirs"] if d != body.get("remove_dir")]
+    save_json(CONFIG, cfg)
+
+
+def serve(open_browser=True):
+    token = secrets.token_urlsafe(16)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def reply(self, code, body, ctype="application/json"):
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def local(self):  # DNS-rebinding guard: only answer when addressed as localhost
+            self.server.last_request = time.time()
+            return self.headers.get("Host", "") in (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
+
+        def do_GET(self):
+            if not self.local() or self.path != "/":
+                return self.reply(404, {})
+            self.reply(200, PAGE.replace("__TOKEN__", token).encode(), "text/html; charset=utf-8")
+
+        def do_POST(self):
+            # The token is only in the page we served, so other sites can't drive this API.
+            if not self.local() or not secrets.compare_digest(self.headers.get("X-Token", ""), token):
+                return self.reply(403, {})
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            except ValueError:
+                return self.reply(400, {})
+            with lock:
+                cfg = load_config()
+                note = None
+                if self.path == "/api/config":
+                    apply_change(cfg, body)
+                elif self.path == "/api/update-runners":
+                    note = update_runners()
+                elif self.path != "/api/sync":
+                    return self.reply(404, {})
+                if body.get("force"):
+                    (CACHE / "probe.json").unlink(missing_ok=True)
+                state = sync(cfg)
+                state["note"] = note
+            self.reply(200, state)
+
+    url = f"http://127.0.0.1:{PORT}/"
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+        server.last_request = time.time()
+    except OSError:  # already running, just show it
+        if open_browser:
+            webbrowser.open(url)
+        return
+    print(f"winplug UI on {url}  (Ctrl-C to stop, exits by itself after 30 idle minutes)")
+    if open_browser:
+        threading.Timer(0.3, webbrowser.open, [url]).start()
+    server.timeout = 60
+    try:
+        while time.time() - server.last_request < 1800:
+            server.handle_request()
+    except KeyboardInterrupt:
+        pass
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", nargs="?", default="gui", choices=["gui", "sync", "list", "update-runners"])
+    ap.add_argument("--no-browser", action="store_true", help="gui: don't open a browser")
+    args = ap.parse_args()
+    if args.command == "gui":
+        return serve(not args.no_browser)
+    if args.command == "update-runners":
+        return print(update_runners())
+    state = sync(load_config()) if args.command == "sync" else scan(load_config())
+    for p in state["plugins"]:
+        mark = "x" if p["enabled"] else " "
+        print(f"[{mark}] {p['format']:5} {p['name']:30} {p['error'] or p.get('file', '')}")
+    if args.command == "sync":
+        print(f"{state['synced']} plugins bridged into {OUT}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

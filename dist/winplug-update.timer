@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly Proton update for winplug
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
