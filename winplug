@@ -44,7 +44,8 @@ lock = threading.Lock()
 def load_config():
     cfg = {"runner": "system", "prefix_runner": {}, "prefixes": [], "dirs": [], "disabled": []}
     try:
-        cfg.update(json.loads(CONFIG.read_text()))
+        saved = json.loads(CONFIG.read_text())
+        cfg.update(saved if isinstance(saved, dict) else {})
     except (OSError, ValueError):
         pass
     return cfg
@@ -52,7 +53,7 @@ def load_config():
 
 def save_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, indent=1))
     tmp.replace(path)
 
@@ -138,26 +139,72 @@ def candidates(cfg):
                     yield f, path, pfx
 
 
-def probe(wine, prefix, fmt, path, cache):
-    """Ask the host what plugins a file contains. Cached until the file changes."""
-    host = LIB / "winplug-host.exe.so"
+def is_proton(wine):
+    return os.path.basename(os.path.dirname(os.path.dirname(os.path.realpath(wine)))) == "files"
+
+
+def runner_env(wine):
+    """Extra environment a Wine build needs when started directly rather than by its launcher.
+
+    Proton keeps the vkd3d DLLs its Direct3D imports outside Wine's DLL folders; its launcher
+    copies them into each prefix. Putting that folder on the Windows PATH has the same effect
+    without touching the prefix."""
+    root = os.path.dirname(os.path.dirname(os.path.realpath(wine)))
+    vkd3d = os.path.join(root, "lib/vkd3d/x86_64-windows")
+    return {"WINEPATH": vkd3d} if os.path.isdir(vkd3d) else {}
+
+
+def share_profile(wine, prefix):
+    """Proton runs everything as a Windows user called "steamuser". In a prefix made by normal Wine
+    that would be a brand new empty profile: no licences, presets or settings. Linking steamuser to
+    the profile that is already there lets both kinds of Wine share it. -> problem text or None"""
+    me = os.environ.get("USER") or HOME.name
+    users = Path(prefix) / "drive_c/users"
+    steam = users / "steamuser"
+    if not is_proton(wine) or me == "steamuser" or not (users / me).is_dir() or steam.is_symlink():
+        return None
+    if steam.exists():  # two real profiles: not ours to pick between
+        return (f"Proton uses the Windows user 'steamuser', but this prefix's licences and settings live under "
+                f"'{me}'. Move {steam} out of the way and sync again; winplug then links the two.")
+    steam.symlink_to(me)
+    return None
+
+
+def run_host(wine, prefix, fmt, path, debug="-all", timeout=180):
+    env = dict(os.environ, WINEPREFIX=prefix, WINEDEBUG=debug, **runner_env(wine))
+    return subprocess.run([wine, str(LIB / "winplug-host.exe.so"), "--probe", fmt, path], env=env,
+                          capture_output=True, text=True, errors="replace", timeout=timeout)
+
+
+def ping(wine, prefix):
+    """Can this Wine start the bridge host in this prefix at all? -> (ok, why not)"""
+    try:
+        r = run_host(wine, prefix, "ping", "-", debug="err+module", timeout=300)  # may migrate the prefix first
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    if "WINPLUG " in r.stdout:
+        return True, ""
+    errs = [l.split("err:", 1)[1] for l in r.stderr.splitlines() if "err:" in l]
+    return False, (errs[0] if errs else "the bridge host did not start")[:160]
+
+
+def stamp_of(path, wine):
     st = os.stat(path)
-    stamp = [st.st_mtime_ns, st.st_size]
+    return [st.st_mtime_ns, st.st_size, wine]  # a plugin can load under one Wine and not another
+
+
+def probe(wine, prefix, fmt, path, cache):
+    """Ask the host what plugins a file contains. Cached until the file or the runner changes."""
+    stamp = stamp_of(path, wine)
     hit = cache.get(path)
     if hit and hit["stamp"] == stamp:
         return hit["plugins"], hit.get("error")
-    env = dict(os.environ, WINEPREFIX=prefix, WINEDEBUG="-all")
-    plugins, error = [], None
     try:
-        out = subprocess.run([wine, str(host), "--probe", fmt, path], env=env, capture_output=True, text=True,
-                             errors="replace", timeout=180).stdout
-        plugins = [json.loads(l[8:]) for l in out.splitlines() if l.startswith("WINPLUG ")]
-        if not plugins:
-            error = "not a plugin" if fmt == "vst2" else "failed to load"
-    except subprocess.TimeoutExpired:
-        error = "timed out while loading"
-    except OSError as e:
-        error = str(e)
+        out = run_host(wine, prefix, fmt, path).stdout
+    except (OSError, subprocess.TimeoutExpired) as e:  # transient: report it, remember nothing
+        return (hit or {}).get("plugins", []), "timed out while loading" if isinstance(e, subprocess.TimeoutExpired) else str(e)
+    plugins = [json.loads(l[8:]) for l in out.splitlines() if l.startswith("WINPLUG ")]
+    error = None if plugins else "not a plugin" if fmt == "vst2" else "failed to load"
     cache[path] = {"stamp": stamp, "plugins": plugins, "error": error}
     return plugins, error
 
@@ -171,11 +218,25 @@ def scan(cfg):
     except (OSError, ValueError):
         cache = {}
     plugins = []
+    cands = list(candidates(cfg))
+    wine_of = {p: avail.get(runner_for(cfg, p, avail)) for p in {c[2] for c in cands}}
+
+    # Before believing any probe, make sure the prefix's runner can start the host at all. A runner
+    # that can't makes every probe come back empty, which must not read as "no plugins here".
+    broken = {}
+    for prefix, wine in sorted(wine_of.items()):
+        problem = share_profile(wine, prefix) if wine else "No Wine found."
+        fresh = all((cache.get(c[1]) or {}).get("stamp") == stamp_of(c[1], wine) for c in cands if c[2] == prefix)
+        if not problem and not fresh:
+            ok, why = ping(wine, prefix)
+            problem = None if ok else f"{runner_for(cfg, prefix, avail)} cannot run the bridge in {prefix}: {why}"
+        if problem:
+            broken[prefix] = problem
 
     def look(c):  # some plugins take seconds to load, so probe a few at a time
-        runner = runner_for(cfg, c[2], avail)
-        return probe(avail[runner], c[2], c[0], c[1], cache) if runner else ([], "no Wine found")
-    cands = list(candidates(cfg))
+        if c[2] in broken:
+            return (cache.get(c[1]) or {}).get("plugins", []), "runner cannot start in this prefix"
+        return probe(wine_of[c[2]], c[2], c[0], c[1], cache)
     with ThreadPoolExecutor(4) as pool:
         results = list(pool.map(look, cands))
     for (fmt, path, prefix), (found, error) in zip(cands, results):
@@ -190,7 +251,7 @@ def scan(cfg):
 
     # Output file names: the plugin name, made unique by format and then by prefix when needed.
     def base(p, level):
-        name = re.sub(r'[/\\:*?"<>|\0]', "_", p["name"]).strip() or "plugin"
+        name = re.sub(r'[/\\:*?"<>|\0]', "_", p["name"]).strip()[:100] or "plugin"
         tags = [p["format"].upper()] * (level > 0) + [os.path.basename(p["prefix"])] * (level > 1) + [str(p["index"])] * (level > 2)
         return name + (f" ({', '.join(tags)})" if tags else "")
     live = [p for p in plugins if p["enabled"]]
@@ -201,20 +262,38 @@ def scan(cfg):
         for p, n in zip(live, names):
             if names.count(n) > 1:
                 p["level"] = level
-    for p in live:
-        p["file"] = base(p, p.pop("level")) + ".so"
+    taken = {}
+    for p in live:  # anything still colliding (same DLL in two folders) gets a number
+        name = base(p, p.pop("level"))
+        taken[name] = taken.get(name, 0) + 1
+        p["file"] = name + (f" {taken[name]}" if taken[name] > 1 else "") + ".so"
     plugins.sort(key=lambda p: (p["prefix"], p["name"].lower(), p["format"]))
     return {"runners": [{"name": n, "path": w} for n, w in avail.items()], "runner": cfg["runner"],
             "prefixes": [{"path": p, "runner": cfg["prefix_runner"].get(p, "")} for p in prefixes(cfg)],
-            "dirs": cfg["dirs"], "plugins": plugins, "out": str(OUT), "log": str(LOG)}
+            "dirs": cfg["dirs"], "plugins": plugins, "out": str(OUT), "log": str(LOG),
+            "broken": list(broken.values())}
+
+
+def stamped_shim(template, name, fmt, index, path, prefix, wine):
+    """A copy of the shim with its launch configuration written into it; None if it doesn't fit."""
+    lines = {"name": name, "format": fmt, "index": index, "plugin": path, "wine": wine,
+             "host": LIB / "winplug-host.exe.so", "log": LOG, "env.WINEPREFIX": prefix, "envdefault.WINEDEBUG": "-all",
+             **{"env." + k: v for k, v in runner_env(wine).items()}}
+    blob = "".join(f"{k}={v}\n" for k, v in lines.items()).encode()
+    if len(blob) >= CFG_SIZE or any("\n" in str(v) for v in lines.values()):
+        return None
+    at = template.index(PLACEHOLDER)
+    return template[:at] + blob.ljust(CFG_SIZE, b"\0") + template[at + CFG_SIZE:]
 
 
 def sync(cfg):
     """Write one stamped copy of the shim per enabled plugin, remove the rest."""
     state = scan(cfg)
+    if state["broken"]:  # nothing is known for sure right now, so leave what is installed alone
+        state["synced"] = len(list(OUT.glob("*.so")))
+        return state
     avail = {r["name"]: r["path"] for r in state["runners"]}
     template = (LIB / "libwinplug.so").read_bytes()
-    at = template.index(PLACEHOLDER)
     OUT.mkdir(parents=True, exist_ok=True)
     CACHE.mkdir(parents=True, exist_ok=True)
     if LOG.exists() and LOG.stat().st_size > 2 << 20:
@@ -223,18 +302,15 @@ def sync(cfg):
     for p in state["plugins"]:
         if not p["enabled"]:
             continue
-        lines = {"name": p["name"], "format": p["format"], "index": p["index"], "plugin": p["path"],
-                 "wine": avail[runner_for(cfg, p["prefix"], avail)], "host": LIB / "winplug-host.exe.so", "log": LOG,
-                 "env.WINEPREFIX": p["prefix"], "envdefault.WINEDEBUG": "-all"}
-        blob = "".join(f"{k}={v}\n" for k, v in lines.items()).encode()
-        if len(blob) >= CFG_SIZE or any("\n" in str(v) for v in lines.values()):
+        data = stamped_shim(template, p["name"], p["format"], p["index"], p["path"], p["prefix"],
+                            avail[runner_for(cfg, p["prefix"], avail)])
+        if not data:
             p["enabled"], p["error"] = False, "path too long"
             continue
-        data = template[:at] + blob.ljust(CFG_SIZE, b"\0") + template[at + CFG_SIZE:]
         target = OUT / p["file"]
         wanted.add(target.name)
         if not target.exists() or target.read_bytes() != data:  # untouched files keep DAW scan caches valid
-            tmp = OUT / (p["file"] + ".tmp")
+            tmp = OUT / f"{p['file']}.{os.getpid()}.tmp"
             tmp.write_bytes(data)
             tmp.chmod(0o755)
             tmp.replace(target)
@@ -394,8 +470,11 @@ def serve(open_browser=True):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             except ValueError:
                 return self.reply(400, {})
+            if not isinstance(body, dict):
+                return self.reply(400, {})
             with lock:
                 cfg = load_config()
+                before = json.dumps(cfg)
                 note = None
                 if self.path == "/api/config":
                     apply_change(cfg, body)
@@ -406,7 +485,12 @@ def serve(open_browser=True):
                 if body.get("force"):
                     (CACHE / "probe.json").unlink(missing_ok=True)
                 state = sync(cfg)
-                state["note"] = note
+                if state["broken"] and self.path == "/api/config" and json.dumps(cfg) != before:
+                    note = "Change undone. " + " ".join(state["broken"])  # e.g. a runner that can't start here
+                    cfg = json.loads(before)
+                    save_json(CONFIG, cfg)
+                    state = sync(cfg)
+                state["note"] = note or " ".join(state["broken"]) or None
             self.reply(200, state)
 
     url = f"http://127.0.0.1:{PORT}/"
@@ -441,8 +525,11 @@ def main():
     for p in state["plugins"]:
         mark = "x" if p["enabled"] else " "
         print(f"[{mark}] {p['format']:5} {p['name']:30} {p['error'] or p.get('file', '')}")
+    for why in state["broken"]:
+        print("error:", why, file=sys.stderr)
     if args.command == "sync":
-        print(f"{state['synced']} plugins bridged into {OUT}")
+        print(f"{state['synced']} plugins bridged into {OUT}" + (" (left untouched)" if state["broken"] else ""))
+    return 1 if state["broken"] else 0
 
 
 if __name__ == "__main__":
