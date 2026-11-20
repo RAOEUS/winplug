@@ -8,9 +8,11 @@ into ~/.vst/winplug, where every Linux DAW already looks.
   winplug sync       scan and (re)write the bridged plugins
   winplug list       show what was found
   winplug watch      keep syncing by itself as plugins get installed or removed (the installer runs this as a service)
+  winplug run PROGRAM [ARGS]   run a Windows program or installer with the same Wine the plugins use
+  winplug vcrun      give prefixes Microsoft's real Visual C++ runtime (some plugins crash on Wine's stand-in)
   winplug update-runners   update Proton builds through ProtonPlus
 """
-import argparse, glob, json, os, re, secrets, shutil, struct, subprocess, sys, threading, time, webbrowser
+import argparse, glob, json, tempfile, urllib.request, os, re, secrets, shutil, struct, subprocess, sys, threading, time, webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,7 +32,7 @@ SCAN = {
     "vst3": ["Program Files/Common Files/VST3"],
     "clap": ["Program Files/Common Files/CLAP"],
     "vst2": ["Program Files/VstPlugins", "Program Files/Steinberg/VstPlugins", "Program Files/Common Files/VST2",
-             "Program Files/Common Files/Steinberg/VST2"],
+             "Program Files/Common Files/Steinberg/VST2", "Program Files/Native Instruments/VSTPlugins 64 bit"],
 }
 EXT = {".vst3": "vst3", ".clap": "clap", ".dll": "vst2"}
 # Wine builds besides the system one: Proton (Steam / ProtonPlus) and standalone builds.
@@ -331,7 +333,7 @@ def scan(cfg, force=False):
         p["file"] = name + (f" {taken[name]}" if taken[name] > 1 else "") + ".so"
     plugins.sort(key=lambda p: (p["prefix"], p["name"].lower(), p["format"]))
     return {"runners": [{"name": n, "path": w} for n, w in avail.items()], "runner": cfg["runner"],
-            "prefixes": [{"path": p, "runner": cfg["prefix_runner"].get(p, "")} for p in prefixes(cfg)],
+            "prefixes": [{"path": p, "runner": cfg["prefix_runner"].get(p, ""), "vcrun": needs_vcrun(p)} for p in prefixes(cfg)],
             "dirs": cfg["dirs"], "plugins": plugins, "out": str(OUT), "log": str(LOG),
             "broken": list(broken.values()), "busy": busy}
 
@@ -405,6 +407,115 @@ def watch(interval=15):
         time.sleep(interval)
 
 
+def run_program(argv):
+    """Run a Windows program in the main prefix with the Wine build the plugins use there.
+
+    Starting things with a different `wine` is how a prefix ends up tied to the wrong build: an
+    installer or a background service left running blocks every other build from it."""
+    cfg = load_config()
+    avail = runners()
+    prefix = next(iter(prefixes(cfg)), str(HOME / ".wine"))
+    wine = avail.get(runner_for(cfg, prefix, avail))
+    run = running_wine(prefix)
+    if run:
+        wine = run[0]
+    if not wine:
+        sys.exit("winplug: no Wine found")
+    problem = share_profile(wine, prefix)
+    if problem:
+        sys.exit("winplug: " + problem)
+    env = dict(os.environ, WINEPREFIX=prefix, **runner_env(wine))
+    env.setdefault("WINEDEBUG", "-all")
+    os.execve(wine, [wine] + argv, env)
+
+
+VCREDIST = "https://aka.ms/vs/17/release/vc_redist.x64.exe"  # Microsoft's own download link
+
+
+def needs_vcrun(prefix):
+    """Is this prefix still on Wine's stand-in for Microsoft's C++ runtime?
+
+    Wine ships its own msvcp140.dll, and it lacks functions real programs call: Kontakt 8, for one,
+    is killed with "unimplemented function msvcp140.dll...". Microsoft's installer does not help,
+    because it skips files it believes are already new enough."""
+    try:
+        with open(os.path.join(prefix, "drive_c/windows/system32/msvcp140.dll"), "rb") as f:
+            return b"Wine builtin DLL" in f.read(128)
+    except OSError:
+        return True  # no file at all: Wine then falls back to its built-in one
+
+
+def unpack(archive, dest):
+    """Unpack a cabinet with whichever of bsdtar, 7z or cabextract is around."""
+    os.makedirs(dest, exist_ok=True)
+    for cmd in (["bsdtar", "-xf", archive, "-C", dest], ["7z", "x", "-y", f"-o{dest}", archive], ["cabextract", "-q", "-d", dest, archive]):
+        if shutil.which(cmd[0]) and subprocess.run(cmd, capture_output=True).returncode == 0:
+            return True
+    return False
+
+
+def vcrun_dlls():
+    """Folder with Microsoft's 64-bit runtime DLLs, fetched from Microsoft once and unpacked.
+
+    They are downloaded rather than shipped with winplug: they are Microsoft's to distribute."""
+    out = CACHE / "vcrun"
+    if (out / "msvcp140.dll").exists():
+        return out
+    with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
+        exe = os.path.join(tmp, "vc_redist.x64.exe")
+        urllib.request.urlretrieve(VCREDIST, exe)
+        with open(exe, "rb") as f:
+            data = f.read()
+        if data[:2] != b"MZ" or len(data) < 5 << 20:
+            raise RuntimeError("the download from Microsoft does not look like the Visual C++ installer")
+        # The installer is a small program with cabinet archives appended; the big one holds the packages.
+        cabs, at = [], data.find(b"MSCF")
+        while at != -1:
+            size = struct.unpack_from("<I", data, at + 8)[0]
+            if data[at + 4:at + 8] == b"\0\0\0\0" and 0 < size <= len(data) - at:
+                cabs.append((size, at))
+            at = data.find(b"MSCF", at + 4)
+        size, at = max(cabs)
+        payload = os.path.join(tmp, "payload.cab")
+        with open(payload, "wb") as f:
+            f.write(data[at:at + size])
+        if not unpack(payload, os.path.join(tmp, "payload")):
+            raise RuntimeError("need bsdtar, 7z or cabextract to unpack the Visual C++ installer")
+        for name in sorted(os.listdir(os.path.join(tmp, "payload"))):  # one of the packages is the runtime itself
+            inner = os.path.join(tmp, "inner-" + name)
+            if unpack(os.path.join(tmp, "payload", name), inner) and os.path.exists(os.path.join(inner, "msvcp140.dll_amd64")):
+                staged = os.path.join(tmp, "dlls")
+                os.makedirs(staged)
+                for dll in os.listdir(inner):
+                    if dll.endswith(".dll_amd64"):
+                        shutil.copy(os.path.join(inner, dll), os.path.join(staged, dll[:-len("_amd64")]))
+                shutil.rmtree(out, ignore_errors=True)
+                os.replace(staged, out)
+                return out
+    raise RuntimeError("could not find the runtime DLLs inside the Visual C++ installer")
+
+
+def install_vcrun(prefix):
+    """Replace Wine's stand-in runtime DLLs in a prefix with Microsoft's. -> what happened, as text"""
+    src, dst = vcrun_dlls(), Path(prefix) / "drive_c/windows/system32"
+    backup = Path(prefix) / "winplug-vcrun-backup"
+    replaced = []
+    for dll in sorted(src.iterdir()):
+        target = dst / dll.name
+        if target.exists() and target.read_bytes() == dll.read_bytes():
+            continue
+        if target.exists() and not (backup / dll.name).exists():
+            backup.mkdir(exist_ok=True)
+            shutil.copy2(target, backup / dll.name)
+        tmp = dst / f"{dll.name}.{os.getpid()}.tmp"
+        shutil.copy(dll, tmp)
+        tmp.replace(target)
+        replaced.append(dll.name)
+    if not replaced:
+        return f"{prefix} already has Microsoft's C++ runtime."
+    return f"Installed Microsoft's C++ runtime in {prefix} ({len(replaced)} files; the ones they replaced are in {backup}). Reload affected plugins."
+
+
 def update_runners():
     """Proton builds are ProtonPlus's job; this just runs its updater when nothing is using Wine."""
     if not shutil.which("protonplus"):
@@ -470,6 +581,7 @@ function render(){
     const ps=S.plugins.filter(p=>p.prefix===px.path);
     const b=S.busy.find(b=>b.prefix===px.path), name=n=>n==='system'?'System Wine':n;
     return `<section><div class="head"><b>${esc(px.path)}</b><label>Runner <select data-prefix="${esc(px.path)}">${opts(px.runner,'Default')}</select></label></div>`+
+      (px.vcrun?`<div class="busy"><span>This prefix is on Wine's stand-in for Microsoft's C++ runtime, which some plugins crash on (Kontakt 8 does). Installing Microsoft's own fixes that; the files are downloaded from Microsoft.</span><button data-vcrun="${esc(px.path)}">Install it</button></div>`:'')+
       (b?`<div class="busy"><span><b>${esc(name(b.running))}</b> is already running in this prefix (${esc(b.programs.join(', ')||'background services only')}), and a prefix can only run one Wine build at a time. Plugins use it too for now; <b>${esc(name(b.chosen))}</b> takes over once it has stopped.</span><button data-stop="${esc(px.path)}" title="Closes every Windows program running in this prefix">Stop it</button></div>`:'')+
       (ps.length?ps.map(p=>`<div class="row"><input type="checkbox" data-key="${esc(p.key)}" ${p.enabled?'checked':''} ${p.error?'disabled':''}>
         <span class="name">${esc(p.name)} <span class="sub" style="font-weight:400">${esc(p.vendor)}</span></span><span class="tag">${p.format.toUpperCase()}</span>
@@ -486,6 +598,7 @@ document.addEventListener('click',e=>{const t=e.target;
   else if(t.id==='upd'){$('msg').textContent='Updating Proton builds…';api('/api/update-runners',{})}
   else if(t.id==='add'&&$('dir').value.trim()){api('/api/config',{add_dir:$('dir').value.trim()});$('dir').value=''}
   else if(t.dataset.stop)api('/api/stop-wine',{prefix:t.dataset.stop})
+  else if(t.dataset.vcrun){$('msg').textContent='Downloading the runtime from Microsoft…';api('/api/vcrun',{prefix:t.dataset.vcrun})}
   else if(t.dataset.rm)api('/api/config',{remove_dir:t.dataset.rm})});
 api('/api/sync',{});
 </script></body></html>"""
@@ -568,6 +681,13 @@ def serve(open_browser=True):
                     apply_change(cfg, body)
                 elif self.path == "/api/update-runners":
                     note = update_runners()
+                elif self.path == "/api/vcrun":
+                    if body.get("prefix") not in prefixes(cfg):
+                        return self.reply(400, {})
+                    try:
+                        note = install_vcrun(body["prefix"])
+                    except Exception as e:  # no network, no unpacker: say so instead of dropping the request
+                        note = f"Could not install the C++ runtime: {e}"
                 elif self.path == "/api/stop-wine":
                     if body.get("prefix") not in prefixes(cfg):
                         return self.reply(400, {})
@@ -604,7 +724,8 @@ def serve(open_browser=True):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", nargs="?", default="gui", choices=["gui", "sync", "list", "watch", "update-runners"])
+    ap.add_argument("command", nargs="?", default="gui", choices=["gui", "sync", "list", "watch", "run", "vcrun", "update-runners"])
+    ap.add_argument("args", nargs=argparse.REMAINDER, help="run: the program and its arguments")
     ap.add_argument("--no-browser", action="store_true", help="gui: don't open a browser")
     args = ap.parse_args()
     if args.command == "gui":
@@ -613,6 +734,12 @@ def main():
         return print(update_runners())
     if args.command == "watch":
         return watch()
+    if args.command == "run":
+        return run_program(args.args) if args.args else sys.exit("usage: winplug run PROGRAM [ARGS]")
+    if args.command == "vcrun":
+        for p in prefixes(load_config()):
+            print(install_vcrun(p) if needs_vcrun(p) else f"{p} already has Microsoft's C++ runtime.")
+        return
     state = sync(load_config()) if args.command == "sync" else scan(load_config())
     for p in state["plugins"]:
         mark = "x" if p["enabled"] else " "
