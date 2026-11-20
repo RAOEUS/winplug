@@ -15,6 +15,8 @@ are there. Found automatically: 64-bit plugins in your Wine prefixes (`~/.wine*`
     winplug            # web UI: choose plugins, pick Wine or a Proton build
     winplug sync       # scan and rewrite now
     winplug list       # show what was found
+    winplug run setup.exe   # run an installer or program with the same Wine the plugins use
+    winplug vcrun      # give prefixes Microsoft's real C++ runtime
 
 You rarely need `sync`: the `winplug-watch` service notices installed, updated or removed plugins
 within half a minute. `./install.sh --no-services` skips the helpers.
@@ -57,11 +59,64 @@ exist as real folders it stops and asks you to move one.
 `winplug update-runners` (the "Update Proton" button) runs ProtonPlus's updater, unless Wine is in
 use. The installer schedules it weekly.
 
+## Installing Windows software
+
+Run installers and Windows programs with `winplug run` instead of plain `wine`:
+
+    winplug run ./SomePluginSetup.exe
+
+It uses the prefix and the Wine build your plugins use. That matters because a prefix belongs to
+whichever Wine build is running in it, and installers love to leave a background service behind.
+
+### Microsoft's C++ runtime
+
+Wine ships its own `msvcp140.dll`, and it is missing functions that real plugins call. The symptom is
+a plugin that dies on load with a line like this in `~/.cache/winplug/winplug.log`:
+
+    wine: Call from ... to unimplemented function msvcp140.dll.??4?$basic_istream@..., aborting
+
+Running Microsoft's installer does not fix it: it skips the files it thinks are already new enough.
+`winplug vcrun` downloads the runtime from Microsoft, unpacks it and puts the real DLLs into each
+prefix that still has Wine's stand-ins (replaced files are kept in `<prefix>/winplug-vcrun-backup`).
+The installer does this for you, and the web UI shows an "Install it" button on prefixes that need
+it. It needs `bsdtar`, `7z` or `cabextract` to unpack. `./install.sh --no-vcrun` skips it.
+
+### Native Instruments (Native Access, Kontakt)
+
+Works, with three things to know. Checked with Native Access 2, Kontakt 8 and a 12 GB library.
+
+1. Install Native Access, then let winplug set up its launcher:
+
+       winplug run ./Native-Access_2.exe
+       ./install.sh          # or just: make native-access
+
+   That installs a `native-access` command and registers it for `native-access://` links. Signing in
+   happens in your normal browser, which then opens such a link to hand the login back to the app.
+   Without the handler nothing happens after you sign in. Two details the launcher takes care of:
+   the app has to be started by its Windows path or the running instance never receives the link,
+   and its output has to go to a file because it dies ("open EISDIR") when stderr is `/dev/null`,
+   which is what it gets when a browser starts it. Its log is `~/.cache/native-access.log`.
+
+2. Start it with `native-access`, sign in, install Kontakt and your libraries. Libraries go to
+   `C:\users\Public\Documents` inside the prefix unless you change that in Native Access, so make
+   sure the prefix is on a disk with room.
+
+3. Kontakt needs Microsoft's C++ runtime (see above). Without it you get "Kontakt 8 has encountered
+   a major problem and has been terminated".
+
+Kontakt then shows up in `~/.vst/winplug` by itself within half a minute; rescan in your DAW.
+
+Native Access leaves a service running (`NTKDaemon.exe`) after you close it. It is harmless as long
+as everything in the prefix uses the same Wine build, which `winplug run` and `native-access` make
+sure of. If it is in the way, the web UI names it and has a "Stop it" button.
+
 ## Testing
 
     make test PLUGIN=~/.vst/winplug/Foo.so       # load, play a note, round-trip state
     build/testhost Foo.so --gui 10 --managed     # also open the editor for 10 s
     build/testhost Foo.so --twice --block 20000  # second instance, oversized blocks; see --hold, --reopen
+    build/testhost Foo.so --gui 40 --note-at 30  # play a note while the editor is open (load a patch by hand first)
+    make test-midi                               # MIDI in and out through every backend
 
 Host and Wine output goes to `~/.cache/winplug/winplug.log`. Run a DAW with `WINEDEBUG=...` set to
 get Wine traces in there.
