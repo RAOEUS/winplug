@@ -56,13 +56,22 @@ services:
 	systemctl --user enable --now winplug-watch.service winplug-update.timer
 	systemctl --user restart winplug-watch.service
 
+# Native Instruments: a launcher for Native Access plus the handler for its native-access:// login
+# link. Without the handler the browser sign-in never gets back to the app.
+native-access:
+	sed 's|@BIN@|$(PREFIX)/bin|' dist/native-access > $(PREFIX)/bin/native-access
+	chmod 755 $(PREFIX)/bin/native-access
+	mkdir -p $(PREFIX)/share/applications
+	sed 's|@BIN@|$(PREFIX)/bin|' dist/native-access-url.desktop > $(PREFIX)/share/applications/native-access-url.desktop
+	xdg-mime default native-access-url.desktop x-scheme-handler/native-access
+
 uninstall:
 	-systemctl --user disable --now winplug-watch.service winplug-update.timer
 	rm -f $(UNITS)/winplug-watch.service $(UNITS)/winplug-update.service $(UNITS)/winplug-update.timer
-	rm -f $(PREFIX)/bin/winplug $(PREFIX)/share/applications/winplug.desktop
+	rm -f $(PREFIX)/bin/winplug $(PREFIX)/bin/native-access $(PREFIX)/share/applications/winplug.desktop $(PREFIX)/share/applications/native-access-url.desktop
 	rm -rf $(PREFIX)/lib/winplug $(HOME)/.vst/winplug
 
-.PHONY: all test test-midi install services uninstall clean
+.PHONY: all test test-midi install services native-access uninstall clean
 clean:
 	rm -rf build
 

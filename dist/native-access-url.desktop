@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Native Access (login link)
+Exec=@BIN@/native-access %u
+MimeType=x-scheme-handler/native-access;
+NoDisplay=true

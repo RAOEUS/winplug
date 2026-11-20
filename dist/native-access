@@ -1,0 +1,9 @@
+#!/bin/sh
+# Native Access under Wine. Also handles the native-access:// link the browser opens after you
+# sign in, which is how the login gets back to the app.
+# - Started by its Windows path: given a unix path, a second instance never hands the link to the
+#   one that is already running.
+# - Output goes to a file: Electron under Wine dies with "open EISDIR" when stderr is /dev/null,
+#   which is what it gets when a browser launches it.
+exec @BIN@/winplug run 'C:\Program Files\Native Instruments\Native Access\Native Access.exe' "$@" \
+    >>"${XDG_CACHE_HOME:-$HOME/.cache}/native-access.log" 2>&1
