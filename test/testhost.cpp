@@ -48,7 +48,7 @@ static intptr_t master(AEffect*, int32_t op, int32_t idx, intptr_t val, void* pt
 
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: testhost <plugin.so> [--gui SECONDS] [--at X,Y] [--managed] [--param N] [--list]\n"); return 2; }
-    int gui = 0, wx = 60, wy = 60, sp = 0, settle = 20, block = 512, announce = 0, hold = 0, reopen = 1, warmup = 0;
+    int gui = 0, wx = 60, wy = 60, sp = 0, settle = 20, block = 512, announce = 0, hold = 0, reopen = 1, warmup = 0, note_at = -1;
     bool twice = false, echo = false, quiet_ok = false;
     bool list = false, managed = false;
     for (int i = 2; i < argc; i++) {
@@ -62,6 +62,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--reopen") && i + 1 < argc) reopen = atoi(argv[++i]);     // open/close the editor this many times
         if (!strcmp(argv[i], "--midi-echo")) echo = true; // plugin must return each note an octave up (test/plugins)
         if (!strcmp(argv[i], "--warmup") && i + 1 < argc) warmup = atoi(argv[++i]);     // seconds of silence first (sample loading)
+        if (!strcmp(argv[i], "--note-at") && i + 1 < argc) note_at = atoi(argv[++i]);   // with --gui: play a note this many seconds in
         if (!strcmp(argv[i], "--quiet-ok")) quiet_ok = true; // don't insist on sound or MIDI after the note-on
         if (!strcmp(argv[i], "--twice")) twice = true;                                  // run a second instance alongside
         if (!strcmp(argv[i], "--managed")) managed = true; // let the window manager frame the window, like a DAW's
@@ -221,11 +222,19 @@ int main(int argc, char** argv) {
         disp(effEditGetRect, 0, 0, &rc);
         printf("editor open, window %#lx at %d,%d\n", win, wx, wy);
         fflush(stdout);
-        for (int i = 0; i < gui * 20; i++) {
-            disp(effEditIdle);
+        float gui_peak = 0;
+        for (int i = 0; i < gui * 100; i++) { // audio keeps running while the editor is open, like in a DAW
+            if (i % 5 == 0) disp(effEditIdle);
+            if (note_at >= 0 && i == note_at * 100) {
+                VstMidiEvent m{kVstMidiType, sizeof m, 0, 0, 0, 0, {(char)0x90, 60, 100, 0}, 0, 0, 0, 0};
+                VstEvents ev{1, 0, {(VstEvent*)&m, nullptr}};
+                disp(effProcessEvents, 0, 0, &ev);
+            }
             fx->processReplacing(fx, ip.data(), op.data(), block);
-            usleep(50000);
+            if (note_at >= 0 && i >= note_at * 100) for (auto& ch : ob) for (float v : ch) gui_peak = std::fmax(gui_peak, std::fabs(v));
+            usleep(10000);
         }
+        if (note_at >= 0) printf("note played with the editor open: peak %.4f\n", gui_peak);
         disp(effEditClose);
         XDestroyWindow(dpy, win);
         XCloseDisplay(dpy);
