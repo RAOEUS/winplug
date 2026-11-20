@@ -45,6 +45,11 @@ Before a runner change is accepted, winplug checks that the runner can actually 
 that prefix; if it can't, the change is undone and the reason shown. A failed check never removes
 plugins that are already bridged.
 
+A prefix belongs to one Wine build for as long as anything is running in it, and an invisible
+Windows background service is enough. If a different build than the chosen one is already running
+there, winplug and the plugins use that build for the time being instead of failing; the UI says so
+and offers to stop it.
+
 Proton runs as a Windows user called `steamuser`. In a prefix made by ordinary Wine, winplug links
 `users/steamuser` to your existing profile so licences, presets and settings are shared. If both
 exist as real folders it stops and asks you to move one.

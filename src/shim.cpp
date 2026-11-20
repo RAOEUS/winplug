@@ -3,12 +3,14 @@
 // then mostly just shuttles: audio/MIDI/parameters through shared memory, the rest over a socket.
 #include "proto.h"
 #include <csignal>
+#include <dirent.h>
 #include <fcntl.h>
 #include <mutex>
 #include <poll.h>
 #include <sched.h>
 #include <spawn.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
@@ -31,6 +33,32 @@ static std::string cfg(const char* key) {
         p = e + 1;
     }
     return "";
+}
+
+// The `wine` of the build that is serving this prefix right now, or "". A prefix belongs to one
+// wineserver for as long as anything runs in it (an invisible Windows service is enough), and a
+// different Wine build cannot attach to it.
+static std::string running_wine(const std::string& prefix) {
+    struct stat st;
+    if (stat(prefix.c_str(), &st)) return "";
+    char tag[64];
+    snprintf(tag, sizeof tag, "/server-%llx-%llx", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino);
+    std::string found;
+    DIR* proc = opendir("/proc");
+    for (dirent* e; proc && found.empty() && (e = readdir(proc));) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        char exe[4096], cwd[4096];
+        std::string base = std::string("/proc/") + e->d_name;
+        ssize_t n = readlink((base + "/exe").c_str(), exe, sizeof exe - 1), m = readlink((base + "/cwd").c_str(), cwd, sizeof cwd - 1);
+        if (n <= 0 || m <= 0) continue;
+        std::string x(exe, n), c(cwd, m);
+        const std::string name = "/wineserver";
+        if (x.size() > name.size() && !x.compare(x.size() - name.size(), name.size(), name) && c.size() > strlen(tag)
+            && !c.compare(c.size() - strlen(tag), strlen(tag), tag))
+            found = x.substr(0, x.size() - name.size()) + "/wine";
+    }
+    if (proc) closedir(proc);
+    return !found.empty() && !access(found.c_str(), X_OK) ? found : "";
 }
 
 struct Plugin {
@@ -97,6 +125,23 @@ struct Plugin {
             if (!e) break;
             p = e + 1;
         }
+        // If another Wine build already runs in this prefix, the configured one would just fail to
+        // attach. A plugin that loads under the other build beats one that doesn't load.
+        std::string prefix;
+        for (auto& s : env) if (!s.compare(0, 11, "WINEPREFIX=")) prefix = s.substr(11);
+        std::string other = prefix.empty() ? "" : running_wine(prefix);
+        char* running = other.empty() ? nullptr : realpath(other.c_str(), nullptr);
+        char* chosen = other.empty() ? nullptr : realpath(wine.c_str(), nullptr);
+        if (running && (!chosen || strcmp(running, chosen))) {
+            fprintf(stderr, "winplug: %s: %s is already running in %s, using it instead of %s\n", cfg("name").c_str(), other.c_str(), prefix.c_str(), wine.c_str());
+            wine = other;
+            for (auto& s : env) if (!s.compare(0, 9, "WINEPATH=")) s = "WINEPATH="; // that was for the configured build
+            std::string vkd3d = other.substr(0, other.rfind("/bin/wine")) + "/lib/vkd3d/x86_64-windows";
+            if (!access(vkd3d.c_str(), R_OK)) env.push_back("WINEPATH=" + vkd3d);
+        }
+        free(running);
+        free(chosen);
+
         std::vector<char*> envp;
         for (char** e = environ; *e; e++) {
             bool overridden = false;

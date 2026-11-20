@@ -171,6 +171,48 @@ def share_profile(wine, prefix):
     return None
 
 
+WINE_SERVICES = {"services.exe", "winedevice.exe", "plugplay.exe", "svchost.exe", "rpcss.exe", "explorer.exe",
+                 "lsass.exe", "conhost.exe", "start.exe", "winemenubuilder.exe", "tabtip.exe"}
+
+
+def running_wine(prefix):
+    """The Wine build serving this prefix right now -> (wine binary, [programs open]) or None.
+
+    A prefix belongs to one wineserver, so to one Wine build, for as long as anything runs in it,
+    and a Windows background service nobody can see is enough to keep it running."""
+    try:
+        st = os.stat(prefix)
+    except OSError:
+        return None
+    tag, wine, programs = f"server-{st.st_dev:x}-{st.st_ino:x}", None, set()
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+            if os.path.basename(exe) == "wineserver" and os.path.basename(os.readlink(f"/proc/{pid}/cwd")) == tag:
+                wine = os.path.join(os.path.dirname(exe), "wine")
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                arg0 = f.read().split(b"\0")[0].decode(errors="replace")
+            if re.match(r"[A-Za-z]:\\", arg0):
+                programs.add(arg0.rsplit("\\", 1)[-1])
+        except OSError:
+            continue
+    return (wine, sorted(programs - WINE_SERVICES)) if wine and os.access(wine, os.X_OK) else None
+
+
+def stop_wine(prefix):
+    """Close everything running in a prefix, using the Wine build that is running it."""
+    run = running_wine(prefix)
+    if not run:
+        return "Nothing was running there."
+    subprocess.run([os.path.join(os.path.dirname(run[0]), "wineserver"), "-k"], env=dict(os.environ, WINEPREFIX=prefix),
+                   capture_output=True, timeout=30)
+    for _ in range(100):
+        if not running_wine(prefix):
+            break
+        time.sleep(0.1)
+    return "Stopped."
+
+
 def run_host(wine, prefix, fmt, path, debug="-all", timeout=180):
     env = dict(os.environ, WINEPREFIX=prefix, WINEDEBUG=debug, **runner_env(wine))
     return subprocess.run([wine, str(LIB / "winplug-host.exe.so"), "--probe", fmt, path], env=env,
@@ -197,9 +239,11 @@ def stamp_of(path, wine):
     return [st.st_mtime_ns, st.st_size, wine]  # a plugin can load under one Wine and not another
 
 
-def probe(wine, prefix, fmt, path, cache, force=False):
-    """Ask the host what plugins a file contains. Cached until the file or the runner changes."""
-    stamp = stamp_of(path, wine)
+def probe(wine, prefix, fmt, path, cache, force=False, chosen=None):
+    """Ask the host what plugins a file contains. Cached until the file or the chosen runner changes.
+
+    wine is the build to run now; chosen is the configured one when they differ (see running_wine)."""
+    stamp = stamp_of(path, chosen or wine)
     hit = cache.get(path)
     if hit and hit["stamp"] == stamp and not force:
         return hit["plugins"], hit.get("error")
@@ -227,6 +271,16 @@ def scan(cfg, force=False):
     plugins = []
     cands = list(candidates(cfg))
     wine_of = {p: avail.get(runner_for(cfg, p, avail)) for p in {c[2] for c in cands}}
+    # Where another Wine build is already running in a prefix, the chosen one cannot attach. Use the
+    # running one for now (the shim does the same when a DAW loads a plugin) and say so.
+    name_of = {os.path.realpath(w): n for n, w in avail.items()}
+    busy, use = [], dict(wine_of)
+    for prefix, wine in sorted(wine_of.items()):
+        run = running_wine(prefix)
+        if run and wine and os.path.realpath(run[0]) != os.path.realpath(wine):
+            use[prefix] = run[0]
+            busy.append({"prefix": prefix, "programs": run[1], "chosen": runner_for(cfg, prefix, avail),
+                         "running": name_of.get(os.path.realpath(run[0]), run[0])})
 
     # Before believing any probe, make sure the prefix's runner can start the host at all. A runner
     # that can't makes every probe come back empty, which must not read as "no plugins here".
@@ -235,8 +289,8 @@ def scan(cfg, force=False):
         problem = share_profile(wine, prefix) if wine else "No Wine found."
         fresh = not force and all((cache.get(c[1]) or {}).get("stamp") == stamp_of(c[1], wine) for c in cands if c[2] == prefix)
         if not problem and not fresh:
-            ok, why = ping(wine, prefix)
-            problem = None if ok else f"{runner_for(cfg, prefix, avail)} cannot run the bridge in {prefix}: {why}"
+            ok, why = ping(use[prefix], prefix)
+            problem = None if ok else f"{name_of.get(os.path.realpath(use[prefix]), use[prefix])} cannot run the bridge in {prefix}: {why}"
         if problem:
             broken[prefix] = problem
 
@@ -244,7 +298,7 @@ def scan(cfg, force=False):
         if c[2] in broken:  # show what was known before; the reason is reported once, for the prefix
             hit = cache.get(c[1])
             return (hit["plugins"], hit.get("error")) if hit else ([], "not checked yet")
-        return probe(wine_of[c[2]], c[2], c[0], c[1], cache, force)
+        return probe(use[c[2]], c[2], c[0], c[1], cache, force, chosen=wine_of[c[2]])
     with ThreadPoolExecutor(4) as pool:
         results = list(pool.map(look, cands))
     for (fmt, path, prefix), (found, error) in zip(cands, results):
@@ -279,7 +333,7 @@ def scan(cfg, force=False):
     return {"runners": [{"name": n, "path": w} for n, w in avail.items()], "runner": cfg["runner"],
             "prefixes": [{"path": p, "runner": cfg["prefix_runner"].get(p, "")} for p in prefixes(cfg)],
             "dirs": cfg["dirs"], "plugins": plugins, "out": str(OUT), "log": str(LOG),
-            "broken": list(broken.values())}
+            "broken": list(broken.values()), "busy": busy}
 
 
 def stamped_shim(template, name, fmt, index, path, prefix, wine):
@@ -385,6 +439,7 @@ label{color:var(--dim);font-size:13px}
 .tag{font-size:11.5px;font-weight:700;letter-spacing:.04em;border:1px solid var(--line);border-radius:5px;padding:1px 6px;color:var(--dim)}
 .err{color:var(--bad)}.okc{color:var(--ok)}
 #msg{white-space:pre-wrap;color:var(--dim);font-size:13.5px;min-height:1.4em;margin:0 2px 14px}
+.busy{display:flex;gap:12px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line);font-size:13.5px;color:var(--dim)}.busy span{flex:1}.busy b{color:var(--fg)}
 .empty{padding:14px;color:var(--dim)}.dirs{padding:11px 14px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .dirs input{flex:1;min-width:200px}.chip{font-family:ui-monospace,monospace;font-size:12.5px;border:1px solid var(--line);border-radius:6px;padding:3px 8px}
 .chip a{color:var(--bad);cursor:pointer;margin-left:6px;text-decoration:none}
@@ -413,7 +468,9 @@ function render(){
   $('msg').innerHTML=(S.note?`<span class="${S.broken.length?'err':''}">${esc(S.note)}</span>\n`:'')+(S.broken.length?'Nothing was changed. ':'')+`<span class="okc">${on} plugin${on==1?'':'s'}</span> bridged into ${esc(S.out)} as VST2. Rescan them in your DAW after changes.`;
   $('list').innerHTML=S.prefixes.map(px=>{
     const ps=S.plugins.filter(p=>p.prefix===px.path);
+    const b=S.busy.find(b=>b.prefix===px.path), name=n=>n==='system'?'System Wine':n;
     return `<section><div class="head"><b>${esc(px.path)}</b><label>Runner <select data-prefix="${esc(px.path)}">${opts(px.runner,'Default')}</select></label></div>`+
+      (b?`<div class="busy"><span><b>${esc(name(b.running))}</b> is already running in this prefix (${esc(b.programs.join(', ')||'background services only')}), and a prefix can only run one Wine build at a time. Plugins use it too for now; <b>${esc(name(b.chosen))}</b> takes over once it has stopped.</span><button data-stop="${esc(px.path)}" title="Closes every Windows program running in this prefix">Stop it</button></div>`:'')+
       (ps.length?ps.map(p=>`<div class="row"><input type="checkbox" data-key="${esc(p.key)}" ${p.enabled?'checked':''} ${p.error?'disabled':''}>
         <span class="name">${esc(p.name)} <span class="sub" style="font-weight:400">${esc(p.vendor)}</span></span><span class="tag">${p.format.toUpperCase()}</span>
         <span class="sub ${p.error?'err':''}">${p.error?esc(p.error)+' — ':''}${esc(p.path.replace(px.path+'/drive_c/','C:/'))}</span></div>`).join(''):'<div class="empty">No 64-bit plugins found in this prefix.</div>')+'</section>'}).join('')
@@ -428,6 +485,7 @@ document.addEventListener('click',e=>{const t=e.target;
   if(t.id==='sync')api('/api/sync',{force:true});
   else if(t.id==='upd'){$('msg').textContent='Updating Proton builds…';api('/api/update-runners',{})}
   else if(t.id==='add'&&$('dir').value.trim()){api('/api/config',{add_dir:$('dir').value.trim()});$('dir').value=''}
+  else if(t.dataset.stop)api('/api/stop-wine',{prefix:t.dataset.stop})
   else if(t.dataset.rm)api('/api/config',{remove_dir:t.dataset.rm})});
 api('/api/sync',{});
 </script></body></html>"""
@@ -510,6 +568,10 @@ def serve(open_browser=True):
                     apply_change(cfg, body)
                 elif self.path == "/api/update-runners":
                     note = update_runners()
+                elif self.path == "/api/stop-wine":
+                    if body.get("prefix") not in prefixes(cfg):
+                        return self.reply(400, {})
+                    note = stop_wine(body["prefix"])
                 elif self.path != "/api/sync":
                     return self.reply(404, {})
                 state = sync(cfg, force=bool(body.get("force")))
