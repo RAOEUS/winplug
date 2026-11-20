@@ -185,6 +185,9 @@ def ping(wine, prefix):
         return False, str(e)
     if "WINPLUG " in r.stdout:
         return True, ""
+    if "version mismatch" in r.stderr:  # a prefix is served by one wineserver, so by one Wine build, at a time
+        return False, ("a different Wine build is running in this prefix right now. Close the Windows programs "
+                       "that are open in it, or pick the runner they were started with")
     errs = [l.split("err:", 1)[1] for l in r.stderr.splitlines() if "err:" in l]
     return False, (errs[0] if errs else "the bridge host did not start")[:160]
 
@@ -194,11 +197,11 @@ def stamp_of(path, wine):
     return [st.st_mtime_ns, st.st_size, wine]  # a plugin can load under one Wine and not another
 
 
-def probe(wine, prefix, fmt, path, cache):
+def probe(wine, prefix, fmt, path, cache, force=False):
     """Ask the host what plugins a file contains. Cached until the file or the runner changes."""
     stamp = stamp_of(path, wine)
     hit = cache.get(path)
-    if hit and hit["stamp"] == stamp:
+    if hit and hit["stamp"] == stamp and not force:
         return hit["plugins"], hit.get("error")
     try:
         out = run_host(wine, prefix, fmt, path).stdout
@@ -210,8 +213,11 @@ def probe(wine, prefix, fmt, path, cache):
     return plugins, error
 
 
-def scan(cfg):
-    """Everything the UI and sync need: runners, prefixes and the plugin list with output names."""
+def scan(cfg, force=False):
+    """Everything the UI and sync need: runners, prefixes and the plugin list with output names.
+
+    force re-probes every file, but only where the runner works: what is already known is never
+    thrown away first."""
     avail = runners()
     cache_file = CACHE / "probe.json"
     try:
@@ -227,7 +233,7 @@ def scan(cfg):
     broken = {}
     for prefix, wine in sorted(wine_of.items()):
         problem = share_profile(wine, prefix) if wine else "No Wine found."
-        fresh = all((cache.get(c[1]) or {}).get("stamp") == stamp_of(c[1], wine) for c in cands if c[2] == prefix)
+        fresh = not force and all((cache.get(c[1]) or {}).get("stamp") == stamp_of(c[1], wine) for c in cands if c[2] == prefix)
         if not problem and not fresh:
             ok, why = ping(wine, prefix)
             problem = None if ok else f"{runner_for(cfg, prefix, avail)} cannot run the bridge in {prefix}: {why}"
@@ -235,9 +241,10 @@ def scan(cfg):
             broken[prefix] = problem
 
     def look(c):  # some plugins take seconds to load, so probe a few at a time
-        if c[2] in broken:
-            return (cache.get(c[1]) or {}).get("plugins", []), "runner cannot start in this prefix"
-        return probe(wine_of[c[2]], c[2], c[0], c[1], cache)
+        if c[2] in broken:  # show what was known before; the reason is reported once, for the prefix
+            hit = cache.get(c[1])
+            return (hit["plugins"], hit.get("error")) if hit else ([], "not checked yet")
+        return probe(wine_of[c[2]], c[2], c[0], c[1], cache, force)
     with ThreadPoolExecutor(4) as pool:
         results = list(pool.map(look, cands))
     for (fmt, path, prefix), (found, error) in zip(cands, results):
@@ -287,9 +294,9 @@ def stamped_shim(template, name, fmt, index, path, prefix, wine):
     return template[:at] + blob.ljust(CFG_SIZE, b"\0") + template[at + CFG_SIZE:]
 
 
-def sync(cfg):
+def sync(cfg, force=False):
     """Write one stamped copy of the shim per enabled plugin, remove the rest."""
-    state = scan(cfg)
+    state = scan(cfg, force)
     if state["broken"]:  # nothing is known for sure right now, so leave what is installed alone
         state["synced"] = len(list(OUT.glob("*.so")))
         return state
@@ -403,7 +410,7 @@ const opts=(sel,first)=>(first?`<option value="">${first}</option>`:'')+S.runner
 function render(){
   $('runner').innerHTML=opts(S.runner);
   const on=S.plugins.filter(p=>p.enabled).length;
-  $('msg').innerHTML=(S.note?esc(S.note)+'\n':'')+`<span class="okc">${on} plugin${on==1?'':'s'}</span> bridged into ${esc(S.out)} as VST2. Rescan them in your DAW after changes.`;
+  $('msg').innerHTML=(S.note?`<span class="${S.broken.length?'err':''}">${esc(S.note)}</span>\n`:'')+(S.broken.length?'Nothing was changed. ':'')+`<span class="okc">${on} plugin${on==1?'':'s'}</span> bridged into ${esc(S.out)} as VST2. Rescan them in your DAW after changes.`;
   $('list').innerHTML=S.prefixes.map(px=>{
     const ps=S.plugins.filter(p=>p.prefix===px.path);
     return `<section><div class="head"><b>${esc(px.path)}</b><label>Runner <select data-prefix="${esc(px.path)}">${opts(px.runner,'Default')}</select></label></div>`+
@@ -505,9 +512,7 @@ def serve(open_browser=True):
                     note = update_runners()
                 elif self.path != "/api/sync":
                     return self.reply(404, {})
-                if body.get("force"):
-                    (CACHE / "probe.json").unlink(missing_ok=True)
-                state = sync(cfg)
+                state = sync(cfg, force=bool(body.get("force")))
                 if state["broken"] and self.path == "/api/config" and json.dumps(cfg) != before:
                     note = "Change undone. " + " ".join(state["broken"])  # e.g. a runner that can't start here
                     cfg = json.loads(before)
