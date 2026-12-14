@@ -94,9 +94,17 @@ void host_latency(int samples) {
     host_notify(N_LATENCY, samples);
 }
 
+// Bring one cached value up to date with the plugin. A value still on its way to the plugin (dirty)
+// is newer than anything the plugin can report, and stays: overwriting it would send the stale
+// reading to the plugin in its place. Compare-exchange, so a DAW write in between wins too.
+static void refresh_param(int i) {
+    float seen = g_params[i].load(std::memory_order_relaxed);
+    if (!g_dirty[i].load(std::memory_order_relaxed)) g_params[i].compare_exchange_strong(seen, g_be->get_param(i), std::memory_order_relaxed);
+}
+
 void host_params_changed() {
     if (!g_shm) return;
-    for (int i = 0; i < g_np; i++) g_params[i].store(g_be->get_param(i), std::memory_order_relaxed);
+    for (int i = 0; i < g_np; i++) refresh_param(i);
     host_notify(N_UPDATE_DISPLAY);
 }
 
@@ -278,13 +286,9 @@ static void on_timer() {
             }
     // Plugins change parameters without telling the host (state loads that finish later, program
     // changes), and the shim answers getParameter from the shared cache. Keep the cache honest by
-    // re-reading a slice every tick; anything the DAW has in flight (dirty) is left alone.
+    // re-reading a slice every tick.
     static int cursor;
-    for (int k = 0; k < 512 && k < g_np; k++, cursor = (cursor + 1) % g_np) {
-        float seen = g_params[cursor].load(std::memory_order_relaxed);
-        if (!g_dirty[cursor].load(std::memory_order_relaxed)) // compare-exchange: a DAW write in between wins
-            g_params[cursor].compare_exchange_strong(seen, g_be->get_param(cursor), std::memory_order_relaxed);
-    }
+    for (int k = 0; k < 512 && k < g_np; k++, cursor = (cursor + 1) % g_np) refresh_param(cursor);
     g_be->idle();
 }
 
