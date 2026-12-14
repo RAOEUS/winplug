@@ -35,6 +35,7 @@ static unsigned g_xwin;
 bool x_embed(unsigned child, unsigned parent); // xembed.cpp
 void x_focus(unsigned win);
 void x_sync_pos(unsigned win, bool force);
+static void fix_dxgi();
 
 enum { WM_RPC = WM_APP + 1, WM_WAKE, WM_BYE, WM_RESIZE };
 struct Rpc { Msg m; std::vector<uint8_t> in, out; Msg r; };
@@ -141,6 +142,7 @@ static bool editor_open(unsigned parent, int& w, int& h) {
     g_editor = CreateWindowExW(0, L"winplug-editor", L"winplug", WS_POPUP | WS_CLIPCHILDREN, 0, 0, 640, 480,
                                nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     w = h = 0;
+    fix_dxgi(); // before the plugin's first paint
     if (!g_be->editor_open(g_editor, w, h)) {
         DestroyWindow(g_editor);
         g_editor = nullptr;
@@ -160,13 +162,27 @@ static bool editor_open(unsigned parent, int& w, int& h) {
     return true;
 }
 
+// Two things Wine's DXGI lacks and JUCE editors depend on, patched in once a plugin has loaded it.
+//
 // Stock Wine and Proton leave IDXGIOutput::WaitForVBlank unimplemented (E_NOTIMPL). JUCE plugins
 // drive all repainting from it, so their editors freeze after the first frame. Every output object
 // shares one vtable, so give it a working implementation: wait one refresh interval.
-static DWORD g_frame_ms = 16;
+// The other is composition swap chains, see d2d.cpp.
+DWORD g_frame_ms = 16;
 static HRESULT WINAPI wait_for_vblank(IDXGIOutput*) { Sleep(g_frame_ms); return S_OK; }
+void fix_composition(HMODULE dxgi); // d2d.cpp
 
-static void fix_vblank(HMODULE dxgi) {
+static void fix_dxgi() {
+    static bool done;
+    HMODULE dxgi = done ? nullptr : GetModuleHandleA("dxgi.dll");
+    if (!dxgi) return; // only plugins that use DXGI need it
+    done = true;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof dm;
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 250)
+        g_frame_ms = 1000 / dm.dmDisplayFrequency;
+    fix_composition(dxgi);
+
     IDXGIFactory* f = nullptr;
     IDXGIAdapter* a = nullptr;
     IDXGIOutput* o = nullptr;
@@ -175,10 +191,6 @@ static void fix_vblank(HMODULE dxgi) {
     auto create = (HRESULT (WINAPI*)(REFIID, void**))GetProcAddress(dxgi, "CreateDXGIFactory");
     if (!create || FAILED(create(__uuidof(IDXGIFactory), (void**)&f))) return;
     if (SUCCEEDED(f->EnumAdapters(0, &a)) && SUCCEEDED(a->EnumOutputs(0, &o)) && o->WaitForVBlank() == E_NOTIMPL) {
-        DEVMODEW dm{};
-        dm.dmSize = sizeof dm;
-        if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 250)
-            g_frame_ms = 1000 / dm.dmDisplayFrequency;
         void** slot = *(void***)o + 10; // IUnknown 3 + IDXGIObject 4 + GetDesc, GetDisplayModeList, FindClosestMatchingMode
         DWORD prot;
         if (VirtualProtect(slot, sizeof *slot, PAGE_READWRITE, &prot)) {
@@ -245,12 +257,7 @@ static void handle(Rpc& q) {
 }
 
 static void on_timer() {
-    static bool vblank_checked;
-    HMODULE dxgi = g_editor && !vblank_checked ? GetModuleHandleA("dxgi.dll") : nullptr;
-    if (dxgi) { // only plugins that use DXGI need it
-        vblank_checked = true;
-        fix_vblank(dxgi);
-    }
+    if (g_editor) fix_dxgi(); // for plugins that only load DXGI once their editor is up
     static unsigned tick;
     if (g_xwin && ++tick % 8 == 0) x_sync_pos(g_xwin, false); // ~4x a second
     if (g_rpc_depth) return; // a plugin pumping messages inside a request must not get idle() re-entered

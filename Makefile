@@ -1,7 +1,7 @@
 PREFIX ?= $(HOME)/.local
 CXXFLAGS ?= -O2 -g
 TP := third_party
-HOST_SRC := src/host.cpp src/be_vst2.cpp src/be_vst3.cpp src/be_clap.cpp $(TP)/pluginterfaces/base/funknown.cpp
+HOST_SRC := src/host.cpp src/d2d.cpp src/be_vst2.cpp src/be_vst3.cpp src/be_clap.cpp $(TP)/pluginterfaces/base/funknown.cpp
 HDRS := $(wildcard src/*.h)
 
 all: build/winplug-host.exe.so build/libwinplug.so
