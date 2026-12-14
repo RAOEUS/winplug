@@ -35,6 +35,9 @@ within half a minute. `./install.sh --no-services` skips the helpers.
   the window's real screen position, so clicks and popup menus land where they should.
 - Stock Wine and Proton lack `IDXGIOutput::WaitForVBlank`, which freezes JUCE plugin GUIs after one
   frame. The host supplies it at runtime, so no patched Wine build is needed.
+- They also lack composition swap chains, DirectComposition and Direct2D layers, which JUCE 8 GUIs
+  are drawn with: without them such an editor stays blank, or shows only its moving parts. The
+  host stands in for all three (`src/d2d.cpp`), again at runtime and only where they are missing.
 
 ## Runners
 
